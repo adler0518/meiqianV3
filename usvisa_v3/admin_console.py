@@ -1,0 +1,1587 @@
+"""美签守候 V4 管理台：读取真实 instances/config，展示并维护用户资料（仅监听 127.0.0.1）。"""
+from __future__ import annotations
+
+import copy
+import errno
+import json
+import os
+import re
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from datetime import date, datetime, timedelta
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+
+from usvisa_v3 import releases
+from usvisa_v3.instances import MasterConfigError, preflight
+from usvisa_v3.paths import REPO_ROOT
+
+DEFAULT_PORT = 8765
+CST_LABEL = "Asia/Shanghai"
+
+POST_REGION = {
+    "上海": "华东 / 上海领区",
+    "北京": "华北 / 北京领区",
+    "广州": "华南 / 广州领区",
+    "沈阳": "东北 / 沈阳领区",
+    "武汉": "华中 / 武汉领区",
+}
+
+STATE_LABELS = {
+    "idle": "未开始",
+    "SCHEDULED_WAIT": "计划等待",
+    "SELF_CHECK": "启动自检",
+    "FIRST_SCREEN": "首屏检查",
+    "LOGIN": "登录中",
+    "RECOVERY": "恢复核对",
+    "WATCH": "正常守候",
+    "READY_CHECK": "正常守候",
+    "FAST_READ": "放号找号",
+    "HIT": "提交预约",
+    "SUBMITTING": "提交预约",
+    "VERIFYING": "核对确认",
+    "WAITING_START": "等待启动",
+    "MANUAL_WAIT": "需要人工",
+    "PAUSED": "已暂停",
+    "STOPPING": "正在停止",
+    "DONE": "已抢到",
+    "STOPPED": "已停止",
+}
+
+PART_LABELS = {"morning": "上午", "afternoon": "下午"}
+TIME_RANGE_RE = re.compile(r"^([01]\d|2[0-3]):[0-5]\d-([01]\d|2[0-3]):[0-5]\d$")
+
+
+def _now_iso() -> str:
+    return datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def _mtime_iso(path: Path) -> str:
+    try:
+        return datetime.fromtimestamp(path.stat().st_mtime).astimezone().isoformat(timespec="seconds")
+    except OSError:
+        return ""
+
+
+def _release_rule_text(post: str) -> str:
+    if not post:
+        return ""
+    try:
+        entries = releases.release_entries(post)
+    except Exception:
+        return ""
+    if not entries:
+        return ""
+    weekdays = ("周一", "周二", "周三", "周四", "周五", "周六", "周日")
+    return "、".join(f"每{weekdays[wd]} {h:02d}:{m:02d}" for wd, h, m in entries)
+
+
+def _next_release_times(post: str) -> tuple[str | None, str | None]:
+    if not post:
+        return None, None
+    try:
+        rel = releases.next_release(post, datetime.now().astimezone())
+    except Exception:
+        return None, None
+    if rel is None:
+        return None, None
+    release_dt = rel.at.astimezone()
+    start_dt = release_dt - timedelta(minutes=15)
+    return release_dt.isoformat(timespec="seconds"), start_dt.isoformat(timespec="seconds")
+
+
+def _upsert_env_lines(lines: list[str], updates: dict[str, str]) -> list[str]:
+    result = list(lines)
+    pending = dict(updates)
+    for index, line in enumerate(result):
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#") or "=" not in stripped:
+            continue
+        key = stripped.split("=", 1)[0].strip()
+        if key in pending:
+            result[index] = f"{key}={pending.pop(key)}"
+    for key, value in pending.items():
+        result.append(f"{key}={value}")
+    return result
+
+
+def _read_log_tail(path: Path, max_lines: int = 12) -> list[str]:
+    try:
+        if not path.exists():
+            return []
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return []
+    lines = [line for line in text.splitlines() if line.strip()]
+    return lines[-max_lines:]
+
+
+def _resolve_path(master_dir: Path, value: str, default: str | None = None) -> Path:
+    text = str(value or default or "").strip()
+    path = Path(os.path.expanduser(text))
+    if not path.is_absolute():
+        path = master_dir / path
+    return path
+
+
+def _parse_env_lines(text: str) -> tuple[dict[str, str], list[str]]:
+    env: dict[str, str] = {}
+    lines = text.splitlines()
+    for line in lines:
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#") or "=" not in stripped:
+            continue
+        key, value = stripped.split("=", 1)
+        key = key.strip()
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+            value = value[1:-1]
+        if key:
+            env[key] = value
+    return env, lines
+
+
+def _atomic_write_private(path: Path, text: str) -> None:
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp")
+    tmp = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+        os.chmod(path, 0o600)
+    finally:
+        if tmp.exists():
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+
+
+def _valid_date(value: str) -> bool:
+    if not value:
+        return True
+    try:
+        parsed = date.fromisoformat(value)
+    except ValueError:
+        return False
+    return parsed.isoformat() == value
+
+
+class RealAdminStore:
+    """从 instances.json 读取真实实例配置，支持在管理台内修改资料并启停真实 worker。"""
+
+    def __init__(self, instances_path: str | Path | None = None, *, popen_factory=None) -> None:
+        self._lock = threading.RLock()
+        self.master_path = Path(instances_path) if instances_path else REPO_ROOT / "instances.json"
+        self.orders: dict[str, dict[str, Any]] = {}
+        self.load_error: str | None = None
+        self._workers: dict[str, Any] = {}
+        self._popen_factory = popen_factory or subprocess.Popen
+        self.reload()
+
+    # ---------- 读取 ----------
+    def reload(self) -> None:
+        with self._lock:
+            entries: dict[str, dict[str, Any]] = {}
+            load_error: str | None = None
+            if not self.master_path.exists():
+                self.orders = {}
+                self.load_error = None
+                return
+            try:
+                raw = json.loads(self.master_path.read_text(encoding="utf-8"))
+                if not isinstance(raw, dict) or not isinstance(raw.get("instances"), list):
+                    raise ValueError("instances.json 结构非法")
+            except (OSError, ValueError) as exc:
+                self.orders = {}
+                self.load_error = f"instances.json 不可读或 JSON 非法: {exc}"
+                return
+            master_dir = self.master_path.resolve().parent
+            for item in raw.get("instances") or []:
+                if not isinstance(item, dict):
+                    continue
+                ident = item.get("id")
+                if not isinstance(ident, str) or not ident.strip():
+                    continue
+                if item.get("enabled") is False:
+                    continue
+                config_path = _resolve_path(master_dir, item.get("config"))
+                secrets_path = _resolve_path(master_dir, item.get("secrets"))
+                workdir = _resolve_path(master_dir, item.get("workdir"), f"instances/{ident}")
+                error: str | None = None
+                cfg: dict[str, Any] = {}
+                try:
+                    loaded = json.loads(config_path.read_text(encoding="utf-8"))
+                    if isinstance(loaded, dict):
+                        cfg = loaded
+                    else:
+                        error = "config.json 顶层必须为对象"
+                except FileNotFoundError:
+                    error = f"缺少 config.json: {config_path}"
+                except (OSError, ValueError) as exc:
+                    error = f"config.json 不可读或 JSON 非法: {exc}"
+                env: dict[str, str] = {}
+                env_lines: list[str] = []
+                try:
+                    env, env_lines = _parse_env_lines(secrets_path.read_text(encoding="utf-8"))
+                except FileNotFoundError:
+                    if error is None:
+                        error = f"缺少 secrets.env: {secrets_path}"
+                except OSError as exc:
+                    if error is None:
+                        error = f"secrets.env 不可读: {exc}"
+                entries[ident] = {
+                    "id": ident,
+                    "config_path": config_path,
+                    "secrets_path": secrets_path,
+                    "workdir": workdir,
+                    "config": cfg,
+                    "env": env,
+                    "env_lines": env_lines,
+                    "load_error": error,
+                }
+            self.orders = entries
+            self.load_error = load_error
+
+    def _public(self, entry: dict[str, Any]) -> dict[str, Any]:
+        cfg = entry.get("config") if isinstance(entry.get("config"), dict) else {}
+        env = entry.get("env") if isinstance(entry.get("env"), dict) else {}
+        account = cfg.get("account") if isinstance(cfg.get("account"), dict) else {}
+        username = str(account.get("username") or "").strip()
+        answers = account.get("security_answers") if isinstance(account.get("security_answers"), dict) else {}
+        security_questions = []
+        answer_set_count = 0
+        for question, answer in answers.items():
+            if not isinstance(question, str) or not question.strip():
+                continue
+            answer_text = str(answer).strip() if isinstance(answer, (str, int, float)) else ""
+            set_flag = bool(answer_text)
+            if set_flag:
+                answer_set_count += 1
+            security_questions.append({"question": question, "answer": answer_text, "answer_set": set_flag})
+        raw_posts = cfg.get("posts") if isinstance(cfg.get("posts"), list) else []
+        posts = [p for p in raw_posts if isinstance(p, str) and p.strip()]
+        target_post = posts[0] if posts else ""
+        raw_members = cfg.get("members") if isinstance(cfg.get("members"), list) else []
+        members: list[dict[str, str]] = []
+        for member in raw_members:
+            if not isinstance(member, dict):
+                continue
+            members.append({
+                "surname_en": str(member.get("surname_en") or "").strip(),
+                "given_name_en": str(member.get("given_name_en") or "").strip(),
+            })
+        date_range = cfg.get("date_range") if isinstance(cfg.get("date_range"), dict) else {}
+        date_start = str(date_range.get("start") or "").strip()
+        date_end = str(date_range.get("end") or "").strip()
+        time_prefs = cfg.get("time_prefs") if isinstance(cfg.get("time_prefs"), dict) else {}
+        time_parts: list[str] = []
+        time_ranges: list[str] = []
+        slots: list[str] = []
+        for part in time_prefs.get("parts") or []:
+            if isinstance(part, str) and part in PART_LABELS:
+                time_parts.append(part)
+                slots.append(PART_LABELS[part])
+        for item in time_prefs.get("ranges") or []:
+            if isinstance(item, str) and item.strip():
+                time_ranges.append(item.strip())
+                slots.append(item.strip())
+        preferred_slot_text = "、".join(slots)
+        raw_blacklist = cfg.get("blacklist") if isinstance(cfg.get("blacklist"), list) else []
+        blacklist = [d.strip() for d in raw_blacklist if isinstance(d, str) and d.strip()]
+        profile_mode = str(cfg.get("profile_mode") or "").strip()
+
+        password = env.get("USVISA_PASSWORD", "").strip()
+        has_password = bool(password)
+        proxy_user = (env.get("PROXY_USER") or env.get("IPROYAL_USER") or "").strip()
+        proxy_pass = (env.get("IPROYAL_PASS") or env.get("PROXY_PASS") or "").strip()
+        proxy_configured = bool(proxy_user and proxy_pass)
+        proxy_text = f"{proxy_user} / {proxy_pass}" if proxy_configured else ""
+        member_ready = bool(members) and all(m["surname_en"] and m["given_name_en"] for m in members)
+        required_missing: list[str] = []
+        if not username:
+            required_missing.append("账号用户名")
+        if not has_password:
+            required_missing.append("登录密码")
+        if answer_set_count == 0:
+            required_missing.append("安全问题答案")
+        if not target_post:
+            required_missing.append("目标领馆")
+        if not member_ready:
+            required_missing.append("成员英文姓名")
+        if profile_mode not in {"persistent", "fresh"}:
+            required_missing.append("profile_mode")
+        if not proxy_configured:
+            required_missing.append("代理凭据")
+
+        state_file = entry["workdir"] / "state" / "state.json"
+        phase = "idle"
+        if state_file.exists():
+            try:
+                state_raw = json.loads(state_file.read_text(encoding="utf-8"))
+                if isinstance(state_raw, dict) and isinstance(state_raw.get("phase"), str):
+                    phase = state_raw["phase"] or "idle"
+            except (OSError, ValueError):
+                phase = "idle"
+        status = phase
+        proc = self._workers.get(entry["id"])
+        worker_running = proc is not None and proc.poll() is None
+        worker_pid = getattr(proc, "pid", None) if worker_running else None
+        worker_exit_code = proc.poll() if (proc is not None and not worker_running) else None
+        log_path = entry["workdir"] / "logs" / "console_worker.log"
+        worker_log_tail = _read_log_tail(log_path)
+        if worker_running and status == "idle":
+            status = "SELF_CHECK"
+        status_label = STATE_LABELS.get(status, status)
+        if entry.get("load_error"):
+            detail = f"配置读取异常：{entry['load_error']}"
+        elif worker_running:
+            detail = f"守候进程运行中（PID {worker_pid}）：{status_label}"
+        elif worker_exit_code is not None and worker_exit_code != 0:
+            detail = f"守候进程已退出（退出码 {worker_exit_code}），请查看下方运行日志"
+        elif status == "idle":
+            detail = "尚未开始"
+        else:
+            detail = f"当前阶段：{status_label}"
+        updated_at = _mtime_iso(state_file) or _mtime_iso(entry["config_path"])
+        created_at = _mtime_iso(self.master_path) or updated_at
+        next_release_at, non_immediate_start_at = _next_release_times(target_post)
+        pacing = cfg.get("pacing") if isinstance(cfg.get("pacing"), dict) else {}
+        start_mode = str(pacing.get("start_mode") or "before_release")
+        return {
+            "order_id": entry["id"],
+            "user_name": username or "（待填写账号）",
+            "username": username,
+            "visa_type": str(cfg.get("visa_type") or "").strip(),
+            "region": POST_REGION.get(target_post, ""),
+            "target_post": target_post,
+            "posts": posts,
+            "date_range_start": date_start,
+            "date_range_end": date_end,
+            "date_range": f"{date_start or '待填写'} 至 {date_end or '待填写'}",
+            "time_parts": time_parts,
+            "time_ranges": time_ranges,
+            "preferred_slot_text": preferred_slot_text,
+            "blacklist": blacklist,
+            "member_count": len(members),
+            "members": members,
+            "member_ready": member_ready,
+            "security_questions": security_questions,
+            "answer_set_count": answer_set_count,
+            "password": password,
+            "has_password": has_password,
+            "proxy_user": proxy_user,
+            "proxy_pass": proxy_pass,
+            "proxy_text": proxy_text,
+            "proxy_configured": proxy_configured,
+            "profile_mode": profile_mode,
+            "required_missing": required_missing,
+            "status": status,
+            "status_label": status_label,
+            "current_step": status_label,
+            "detail": detail,
+            "release_rule": _release_rule_text(target_post),
+            "next_release_at": next_release_at,
+            "non_immediate_start_at": non_immediate_start_at,
+            "start_mode": start_mode,
+            "worker_running": worker_running,
+            "worker_pid": worker_pid,
+            "worker_exit_code": worker_exit_code,
+            "worker_log_tail": worker_log_tail,
+            "created_at": created_at,
+            "updated_at": updated_at,
+            "load_error": entry.get("load_error"),
+        }
+
+    def snapshot(self) -> list[dict[str, Any]]:
+        with self._lock:
+            return [self._public(entry) for entry in self.orders.values()]
+
+    # ---------- 修改 ----------
+    def update_profile(self, order_id: str, profile: Any) -> tuple[bool, str, int]:
+        with self._lock:
+            entry = self.orders.get(order_id)
+            if entry is None:
+                return False, "order not found", 404
+            if not isinstance(profile, dict):
+                return False, "profile 需为对象", 400
+            cfg = copy.deepcopy(entry["config"]) if isinstance(entry.get("config"), dict) else {}
+            account = cfg.get("account") if isinstance(cfg.get("account"), dict) else {}
+            cfg["account"] = account
+            answers = account.get("security_answers") if isinstance(account.get("security_answers"), dict) else {}
+            account["security_answers"] = answers
+            env_updates: dict[str, str] = {}
+            existing_env = entry.get("env") if isinstance(entry.get("env"), dict) else {}
+            try:
+                if "username" in profile:
+                    value = profile["username"]
+                    if not isinstance(value, str):
+                        raise ValueError("账号用户名必须为字符串")
+                    account["username"] = value.strip()
+                if "visa_type" in profile:
+                    value = profile["visa_type"]
+                    if not isinstance(value, str):
+                        raise ValueError("签证类型必须为字符串")
+                    cfg["visa_type"] = value.strip()
+                if "target_post" in profile:
+                    value = profile["target_post"]
+                    if not isinstance(value, str):
+                        raise ValueError("目标领馆必须为字符串")
+                    post = value.strip()
+                    if post and post not in releases.POSTS:
+                        raise ValueError("目标领馆仅支持 上海/北京/广州/沈阳/武汉")
+                    cfg["posts"] = [post] if post else []
+                date_range = cfg.get("date_range") if isinstance(cfg.get("date_range"), dict) else {}
+                cfg["date_range"] = date_range
+                if "date_start" in profile:
+                    value = profile["date_start"]
+                    if not isinstance(value, str):
+                        raise ValueError("日期范围开始必须为字符串")
+                    clean = value.strip()
+                    if not _valid_date(clean):
+                        raise ValueError("date_range.start 需为 YYYY-MM-DD")
+                    date_range["start"] = clean
+                if "date_end" in profile:
+                    value = profile["date_end"]
+                    if not isinstance(value, str):
+                        raise ValueError("日期范围结束必须为字符串")
+                    clean = value.strip()
+                    if not _valid_date(clean):
+                        raise ValueError("date_range.end 需为 YYYY-MM-DD")
+                    date_range["end"] = clean
+                start = str(date_range.get("start") or "")
+                end = str(date_range.get("end") or "")
+                if start and end and start > end:
+                    raise ValueError("date_range.start 不能晚于 date_range.end")
+                time_prefs = cfg.get("time_prefs") if isinstance(cfg.get("time_prefs"), dict) else {}
+                cfg["time_prefs"] = time_prefs
+                if "time_parts" in profile:
+                    value = profile["time_parts"]
+                    if not isinstance(value, list):
+                        raise ValueError("time_prefs.parts 需为列表")
+                    clean_parts: list[str] = []
+                    for part in value:
+                        if not isinstance(part, str) or part not in {"morning", "afternoon"}:
+                            raise ValueError("time_prefs.parts 仅允许 morning/afternoon")
+                        if part not in clean_parts:
+                            clean_parts.append(part)
+                    time_prefs["parts"] = clean_parts
+                if "time_ranges" in profile:
+                    value = profile["time_ranges"]
+                    if isinstance(value, str):
+                        raw_items = [x.strip() for x in re.split(r"[,，\s]+", value) if x.strip()]
+                    elif isinstance(value, list):
+                        raw_items = [x.strip() for x in value if isinstance(x, str) and x.strip()]
+                    else:
+                        raise ValueError("time_prefs.ranges 格式非法")
+                    clean_ranges: list[str] = []
+                    for item in raw_items:
+                        if not TIME_RANGE_RE.fullmatch(item):
+                            raise ValueError("时段范围需为 HH:MM-HH:MM，如 08:00-10:00")
+                        lo, hi = item.split("-")
+                        if lo > hi:
+                            raise ValueError("时段范围起点不能晚于终点")
+                        clean_ranges.append(item)
+                    time_prefs["ranges"] = clean_ranges
+                if "blacklist" in profile:
+                    value = profile["blacklist"]
+                    if isinstance(value, str):
+                        raw_dates = [x.strip() for x in re.split(r"[,，\s]+", value) if x.strip()]
+                    elif isinstance(value, list):
+                        raw_dates = [x.strip() for x in value if isinstance(x, str) and x.strip()]
+                    else:
+                        raise ValueError("排除日期格式非法")
+                    clean_dates: list[str] = []
+                    for d in raw_dates:
+                        if not _valid_date(d):
+                            raise ValueError("排除日期需为 YYYY-MM-DD")
+                        if d not in clean_dates:
+                            clean_dates.append(d)
+                    cfg["blacklist"] = clean_dates
+                if "members" in profile:
+                    value = profile["members"]
+                    if not isinstance(value, list):
+                        raise ValueError("members 需为列表")
+                    if len(value) > 50:
+                        raise ValueError("members 数量过多")
+                    clean_members: list[dict[str, str]] = []
+                    for member in value:
+                        if not isinstance(member, dict):
+                            raise ValueError("members 条目格式非法")
+                        surname = member.get("surname_en", "")
+                        given = member.get("given_name_en", "")
+                        if not isinstance(surname, str) or not isinstance(given, str):
+                            raise ValueError("成员英文姓/名必须为字符串")
+                        clean_members.append({
+                            "surname_en": surname.strip(),
+                            "given_name_en": given.strip(),
+                        })
+                    cfg["members"] = clean_members
+                if "profile_mode" in profile:
+                    value = profile["profile_mode"]
+                    if not isinstance(value, str):
+                        raise ValueError("profile_mode 必须为字符串")
+                    clean = value.strip()
+                    if clean and clean not in {"persistent", "fresh"}:
+                        raise ValueError("profile_mode 仅支持 persistent 或 fresh")
+                    cfg["profile_mode"] = clean
+                if "security_answers" in profile:
+                    value = profile["security_answers"]
+                    if not isinstance(value, dict):
+                        raise ValueError("security_answers 需为对象")
+                    for question, answer in value.items():
+                        if not isinstance(question, str) or not question.strip():
+                            raise ValueError("安全问题不能为空")
+                        if not isinstance(answer, str):
+                            raise ValueError("安全答案必须为字符串")
+                        clean_answer = answer.strip()
+                        if clean_answer:
+                            answers[question.strip()] = clean_answer
+                if "password" in profile:
+                    value = profile["password"]
+                    if not isinstance(value, str):
+                        raise ValueError("登录密码必须为字符串")
+                    clean = value.strip()
+                    if clean:
+                        if "\n" in clean or "\r" in clean:
+                            raise ValueError("登录密码不能包含换行")
+                        env_updates["USVISA_PASSWORD"] = clean
+                if "proxy_user" in profile:
+                    value = profile["proxy_user"]
+                    if not isinstance(value, str):
+                        raise ValueError("代理用户名必须为字符串")
+                    clean = value.strip()
+                    if "\n" in clean or "\r" in clean:
+                        raise ValueError("代理用户名不能包含换行")
+                    if clean:
+                        user_key = "IPROYAL_USER" if ("IPROYAL_USER" in existing_env and "PROXY_USER" not in existing_env) else "PROXY_USER"
+                        env_updates[user_key] = clean
+                if "proxy_pass" in profile:
+                    value = profile["proxy_pass"]
+                    if not isinstance(value, str):
+                        raise ValueError("代理密码必须为字符串")
+                    clean = value.strip()
+                    if "\n" in clean or "\r" in clean:
+                        raise ValueError("代理密码不能包含换行")
+                    if clean:
+                        pass_key = "IPROYAL_PASS" if ("IPROYAL_PASS" in existing_env and "PROXY_PASS" not in existing_env) else "PROXY_PASS"
+                        env_updates[pass_key] = clean
+            except ValueError as exc:
+                return False, str(exc), 400
+
+            try:
+                _atomic_write_private(
+                    entry["config_path"],
+                    json.dumps(cfg, ensure_ascii=False, indent=2) + "\n",
+                )
+                if env_updates:
+                    lines = _upsert_env_lines(list(entry.get("env_lines") or []), env_updates)
+                    _atomic_write_private(entry["secrets_path"], "\n".join(lines) + "\n")
+                    entry["env_lines"] = lines
+                    for k, v in env_updates.items():
+                        entry["env"][k] = v
+                entry["config"] = cfg
+                entry["load_error"] = None
+            except OSError as exc:
+                return False, f"资料写入失败: {exc}", 500
+            return True, "", 200
+
+    def start_worker(self, order_id: str, *, immediate: bool = False) -> tuple[bool, str, int]:
+        with self._lock:
+            entry = self.orders.get(order_id)
+            if entry is None:
+                return False, "order not found", 404
+            proc = self._workers.get(order_id)
+            if proc is not None and proc.poll() is None:
+                return False, "该实例已在运行中", 400
+            public = self._public(entry)
+            missing = public.get("required_missing") or []
+            if missing:
+                return False, f"以下必填项尚未填写，请先补齐并保存：{'、'.join(missing)}", 400
+
+            cfg = copy.deepcopy(entry["config"]) if isinstance(entry.get("config"), dict) else {}
+            pacing = cfg.get("pacing") if isinstance(cfg.get("pacing"), dict) else {}
+            cfg["pacing"] = pacing
+            if immediate:
+                pacing["start_mode"] = "immediate"
+                pacing.pop("start_before_release_minutes", None)
+            else:
+                pacing["start_mode"] = "before_release"
+                pacing["start_before_release_minutes"] = 15
+            try:
+                _atomic_write_private(
+                    entry["config_path"],
+                    json.dumps(cfg, ensure_ascii=False, indent=2) + "\n",
+                )
+                entry["config"] = cfg
+            except OSError as exc:
+                return False, f"写入启动配置失败: {exc}", 500
+
+            try:
+                pf = preflight(self.master_path)
+            except MasterConfigError as exc:
+                return False, f"预检失败：{exc}", 400
+            except Exception as exc:
+                return False, f"预检失败：{type(exc).__name__}: {exc}", 400
+            if not pf.ok:
+                return False, "预检失败：" + "；".join(pf.errors), 400
+
+            log_dir = entry["workdir"] / "logs"
+            log_dir.mkdir(parents=True, exist_ok=True)
+            log_path = log_dir / "console_worker.log"
+            cmd = [
+                sys.executable, "-m", "usvisa_v3",
+                "--worker",
+                "--instances", str(self.master_path),
+                "--instance", order_id,
+            ]
+            try:
+                log_fp = open(log_path, "a", encoding="utf-8")
+                os.chmod(log_path, 0o600)
+                mode_desc = "立即开始" if immediate else "非立即（放号前 15 分钟）"
+                log_fp.write(f"\n=== [{_now_iso()}] 控制台启动 worker（{mode_desc}）===\n")
+                log_fp.flush()
+                proc = self._popen_factory(
+                    cmd,
+                    stdin=subprocess.PIPE,
+                    stdout=log_fp,
+                    stderr=subprocess.STDOUT,
+                    close_fds=True,
+                    text=True,
+                    bufsize=1,
+                )
+                log_fp.close()
+            except OSError as exc:
+                return False, f"启动守候脚本失败: {exc}", 500
+            self._workers[order_id] = proc
+            return True, "", 200
+
+    def stop_worker(self, order_id: str) -> tuple[bool, str, int]:
+        with self._lock:
+            if order_id not in self.orders:
+                return False, "order not found", 404
+            proc = self._workers.get(order_id)
+            if proc is None or proc.poll() is not None:
+                return True, "", 200
+            try:
+                if proc.stdin is not None:
+                    proc.stdin.write("exit\n")
+                    proc.stdin.flush()
+                    proc.stdin.close()
+            except (BrokenPipeError, OSError, ValueError):
+                pass
+            try:
+                proc.send_signal(signal.SIGINT)
+            except (OSError, ValueError):
+                pass
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline:
+                if proc.poll() is not None:
+                    return True, "", 200
+                time.sleep(0.05)
+            try:
+                proc.terminate()
+            except (OSError, ValueError):
+                pass
+            return True, "", 200
+
+
+ADMIN_HTML = r"""<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>美签守候 V4 管理台</title>
+<style>
+* { box-sizing: border-box; }
+body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif; background: #f5f7fb; color: #18202a; }
+header { padding: 18px 24px; background: #102a43; color: #fff; display: flex; align-items: center; justify-content: space-between; gap: 16px; flex-wrap: wrap; }
+h1 { margin: 0; font-size: 20px; }
+h2 { margin: 0; font-size: 16px; }
+.sub { opacity: .82; font-size: 13px; margin-top: 4px; }
+.tools { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+main { padding: 20px; max-width: 1600px; margin: 0 auto; }
+.summary { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 10px; margin-bottom: 14px; }
+.stat { background: #fff; border: 1px solid #d9e2ec; border-radius: 10px; padding: 12px 14px; box-shadow: 0 1px 2px rgba(16,42,67,.06); }
+.stat .label { color: #627d98; font-size: 12px; }
+.stat .value { font-size: 22px; font-weight: 700; margin-top: 4px; }
+.panel { background: #fff; border: 1px solid #d9e2ec; border-radius: 12px; box-shadow: 0 2px 8px rgba(16,42,67,.06); overflow: hidden; }
+.panel-head { padding: 14px 16px; border-bottom: 1px solid #e4ebf3; display: flex; justify-content: space-between; gap: 12px; align-items: center; }
+.hint { color: #627d98; font-size: 12px; }
+.table-wrap { overflow: auto; }
+.order-table { width: 100%; border-collapse: collapse; min-width: 1120px; }
+.order-table th, .order-table td { padding: 12px 14px; border-bottom: 1px solid #e4ebf3; vertical-align: top; text-align: left; }
+.order-table th { color: #627d98; font-size: 12px; font-weight: 700; background: #f8fbff; position: sticky; top: 0; z-index: 1; }
+.row { cursor: pointer; }
+.row:hover { background: #f6fbff; }
+.row.selected { outline: 2px solid #2680c2; outline-offset: -2px; background: #f6fbff; }
+.primary { font-weight: 700; }
+.sub-text { color: #627d98; font-size: 12px; margin-top: 4px; line-height: 1.35; }
+.status-stack { min-width: 138px; }
+.badge { display: inline-block; border-radius: 999px; padding: 5px 10px; font-size: 12px; font-weight: 700; white-space: nowrap; }
+.idle { background: #e4ebf3; color: #334e68; }
+.wait { background: #dbeafe; color: #0b3d91; }
+.run { background: #ffedd5; color: #9a3412; }
+.ok { background: #d1fae5; color: #065f46; }
+.off { background: #e5e7eb; color: #374151; }
+.manual { background: #fee2e2; color: #991b1b; }
+.miss { background: #fef3c7; color: #92400e; }
+button { border: 0; border-radius: 8px; padding: 8px 11px; font-weight: 700; cursor: pointer; }
+button:disabled { opacity: .45; cursor: not-allowed; }
+.detail-primary { background: #1d765c; color: #fff; }
+.danger { background: #b42318; color: #fff; }
+.ghost { background: #e4ebf3; color: #334e68; }
+.small { font-size: 12px; padding: 6px 9px; }
+.req { color: #b42318; font-weight: 700; margin-left: 2px; }
+.missing { color: #b42318; font-weight: 600; }
+.missing-tag { color: #b42318; font-size: 11px; font-weight: 700; margin-left: 6px; }
+.banner { margin-bottom: 12px; padding: 10px 12px; border-radius: 8px; background: #fef2f2; border: 1px solid #fca5a5; color: #991b1b; font-size: 13px; line-height: 1.6; }
+.footer { margin-top: 16px; color: #627d98; font-size: 12px; }
+code { background: #eef2f7; padding: 2px 5px; border-radius: 5px; }
+.modal[hidden] { display: none; }
+.modal { position: fixed; inset: 0; z-index: 10; }
+.modal-backdrop { position: absolute; inset: 0; background: rgba(16,42,67,.34); }
+.modal-panel { position: absolute; right: 0; top: 0; height: 100%; width: min(760px, 96vw); background: #fff; box-shadow: -8px 0 24px rgba(16,42,67,.18); overflow: auto; }
+.modal-top { padding: 16px; border-bottom: 1px solid #e4ebf3; display: flex; justify-content: space-between; gap: 12px; align-items: flex-start; position: sticky; top: 0; background: #fff; z-index: 1; }
+.detail-body { padding: 14px 16px 24px; }
+.section { margin-top: 14px; padding: 12px 14px; border: 1px solid #e4ebf3; border-radius: 10px; background: #fbfdff; }
+.section:first-child { margin-top: 0; }
+.section h3 { margin: 0 0 10px; font-size: 14px; display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.controls { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.check-option { display: inline-flex; align-items: center; gap: 6px; padding: 7px 11px; border: 1px solid #cbd5e1; border-radius: 8px; background: #fff; font-size: 13px; font-weight: 600; color: #334e68; cursor: pointer; user-select: none; }
+.check-option input[type="checkbox"] { width: 15px; height: 15px; margin: 0; accent-color: #1d765c; cursor: pointer; }
+.control-note { margin-top: 10px; padding: 9px 11px; border-radius: 8px; background: #f1f5f9; border: 1px solid #e2e8f0; font-size: 12px; line-height: 1.6; color: #486581; }
+.control-note strong { color: #18202a; }
+.control-note .active-mode { color: #1d765c; font-weight: 700; }
+.log-box { margin-top: 10px; padding: 8px 10px; border-radius: 8px; background: #0f172a; color: #e2e8f0; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; line-height: 1.5; max-height: 160px; overflow: auto; white-space: pre-wrap; word-break: break-all; }
+.form-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 10px 14px; }
+.form-field { display: flex; flex-direction: column; gap: 4px; }
+.form-field label { color: #486581; font-size: 12px; font-weight: 600; }
+.form-field input, .form-field select { width: 100%; padding: 7px 9px; border: 1px solid #cbd5e1; border-radius: 7px; font-size: 13px; background: #fff; }
+.form-field.field-missing label { color: #b42318; }
+.input-missing { border-color: #d92d20 !important; background: #fff5f5 !important; }
+.member-row { display: grid; grid-template-columns: 1fr 1fr auto; gap: 8px; margin-bottom: 8px; align-items: center; }
+.save-row { display: flex; gap: 10px; align-items: center; margin-top: 14px; flex-wrap: wrap; }
+.note { color: #627d98; font-size: 12px; }
+.save-ok { color: #065f46; font-size: 12px; font-weight: 600; }
+.save-err { color: #b42318; font-size: 12px; font-weight: 600; }
+</style>
+</head>
+<body>
+<header>
+  <div>
+    <h1>美签守候 V4 管理台</h1>
+    <div class="sub">真实实例资料维护：一个用户/订单 = 一条记录；点击行查看详情、必填项（带 * 号）与资料补填。</div>
+  </div>
+  <div class="tools">
+    <button class="ghost" onclick="refresh()">刷新</button>
+  </div>
+</header>
+<main>
+  <section class="summary" id="summary"></section>
+  <section class="panel">
+    <div class="panel-head">
+      <h2>订单列表</h2>
+      <div class="hint">点击一行查看用户/订单详情，带 * 号字段为必填，可在详情中修改补充</div>
+    </div>
+    <div class="table-wrap">
+      <table class="order-table">
+        <thead>
+          <tr>
+            <th>状态</th>
+            <th>用户/订单</th>
+            <th>区域/领馆</th>
+            <th>放号时间</th>
+            <th>成员</th>
+            <th>资料完整度</th>
+            <th>更新时间</th>
+            <th>操作</th>
+          </tr>
+        </thead>
+        <tbody id="rows"></tbody>
+      </table>
+    </div>
+  </section>
+  <div class="footer">接口：<code>GET /api/orders</code>，<code>POST /api/action</code>（<code>reload</code> / <code>update_profile</code> / <code>start</code> / <code>stop</code>）；仅监听 <code>127.0.0.1</code>。管理台读取并维护本地真实 instances.json / config.json / secrets.env，点击“开始抢号”将直接启动真实 worker 脚本。</div>
+</main>
+<div class="modal" id="modal" hidden>
+  <div class="modal-backdrop" onclick="closeDetail()"></div>
+  <aside class="modal-panel" aria-label="订单详情">
+    <div class="modal-top">
+      <div>
+        <h2 id="modal-title">订单详情</h2>
+        <div class="sub-text" id="modal-meta"></div>
+      </div>
+      <button class="ghost" onclick="closeDetail()">关闭</button>
+    </div>
+    <div class="detail-body" id="detail"></div>
+  </aside>
+</div>
+<script>
+let orders = [];
+let selectedOrderId = null;
+const immediateSelection = new Map();
+let POSTS = ['上海', '北京', '广州', '沈阳', '武汉'];
+const POST_RULES = {
+  '上海': '每周一 15:00',
+  '北京': '每周四 11:00',
+  '广州': '每周二 10:00、每周三 09:30',
+  '沈阳': '每周四 12:00',
+  '武汉': '每周四 16:00',
+};
+function isImmediateSelected(order) {
+  if (immediateSelection.has(order.order_id)) {
+    return immediateSelection.get(order.order_id);
+  }
+  return order.start_mode === 'immediate';
+}
+
+function esc(v) {
+  return (v === null || v === undefined) ? '' : String(v);
+}
+function fmtTime(v) {
+  if (!v) return '--';
+  const d = new Date(v);
+  if (Number.isNaN(d.getTime())) return v;
+  const p = (n) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${p(d.getMonth()+1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
+}
+function statusClass(status) {
+  const s = String(status || '');
+  if (s === 'DONE' || s === 'success') return 'ok';
+  if (s === 'SCHEDULED_WAIT' || s === 'scheduled_wait') return 'wait';
+  if (s === 'MANUAL_WAIT' || s === 'manual_required') return 'manual';
+  if (s === 'STOPPED' || s === 'stopped') return 'off';
+  if (s === 'idle' || !s) return 'idle';
+  return 'run';
+}
+function div(className, text) {
+  const d = document.createElement('div');
+  if (className) d.className = className;
+  if (text !== undefined) d.textContent = text;
+  return d;
+}
+function cell(child) {
+  const td = document.createElement('td');
+  td.appendChild(child);
+  return td;
+}
+function findOrder() {
+  return orders.find(o => o.order_id === selectedOrderId) || null;
+}
+function renderSummary() {
+  const root = document.getElementById('summary');
+  root.replaceChildren();
+  const total = orders.length;
+  const done = orders.filter(o => o.status === 'DONE' || o.status === 'success').length;
+  const active = orders.filter(o => !['idle', 'DONE', 'success', 'STOPPED', 'stopped', 'PAUSED', 'MANUAL_WAIT', 'manual_required'].includes(o.status)).length;
+  const manual = orders.filter(o => o.status === 'MANUAL_WAIT' || o.status === 'manual_required').length;
+  const incomplete = orders.filter(o => (o.required_missing || []).length > 0).length;
+  const stats = [['订单记录', total], ['已抢到', done], ['守候/等待中', active], ['需要人工', manual], ['资料待补', incomplete]];
+  for (const [label, value] of stats) {
+    const box = div('stat');
+    box.appendChild(div('label', label));
+    box.appendChild(div('value', String(value)));
+    root.appendChild(box);
+  }
+}
+function renderRows() {
+  const root = document.getElementById('rows');
+  root.replaceChildren();
+  for (const order of orders) {
+    const tr = document.createElement('tr');
+    tr.className = `row ${selectedOrderId === order.order_id ? 'selected' : ''}`;
+    tr.onclick = () => openDetail(order.order_id);
+
+    const status = div('status-stack');
+    status.appendChild(div(`badge ${statusClass(order.status)}`, order.status_label || order.status));
+    status.appendChild(div('sub-text', order.current_step || '--'));
+    tr.appendChild(cell(status));
+
+    const user = div();
+    user.appendChild(div('primary', order.user_name));
+    user.appendChild(div('sub-text', order.order_id));
+    if (order.visa_type) user.appendChild(div('sub-text', order.visa_type));
+    tr.appendChild(cell(user));
+
+    const region = div();
+    region.appendChild(div('primary', order.target_post || '待填写'));
+    region.appendChild(div('sub-text', order.region || '--'));
+    tr.appendChild(cell(region));
+
+    const release = div();
+    release.appendChild(div('primary', order.release_rule || '--'));
+    tr.appendChild(cell(release));
+
+    const members = div();
+    members.appendChild(div('primary', `成员 ${order.member_count} 人`));
+    const missingMember = !order.member_ready;
+    members.appendChild(div(missingMember ? 'sub-text missing' : 'sub-text', missingMember ? '英文姓名待补（必填）' : '已填写'));
+    tr.appendChild(cell(members));
+
+    const complete = div();
+    const missing = order.required_missing || [];
+    if (missing.length) {
+      complete.appendChild(div('badge miss', `待补 ${missing.length} 项`));
+      complete.appendChild(div('sub-text', missing.join('、')));
+    } else {
+      complete.appendChild(div('badge ok', '已完整'));
+      complete.appendChild(div('sub-text', '必填项齐全'));
+    }
+    tr.appendChild(cell(complete));
+
+    const updated = div();
+    updated.appendChild(div('sub-text', fmtTime(order.updated_at)));
+    tr.appendChild(cell(updated));
+
+    const action = document.createElement('button');
+    action.className = 'ghost small';
+    action.textContent = '详情';
+    action.onclick = (event) => { event.stopPropagation(); openDetail(order.order_id); };
+    tr.appendChild(cell(action));
+    root.appendChild(tr);
+  }
+}
+function item(label, value, required, missingText) {
+  const dl = document.createElement('dl');
+  dl.className = 'item';
+  const dt = document.createElement('dt');
+  dt.textContent = label;
+  if (required) {
+    const star = document.createElement('span');
+    star.className = 'req';
+    star.textContent = '*';
+    dt.appendChild(star);
+  }
+  const dd = document.createElement('dd');
+  const isEmpty = value === null || value === undefined || value === '';
+  if (isEmpty && required) {
+    dd.className = 'missing';
+    dd.textContent = missingText || '待填写（必填）';
+  } else {
+    dd.textContent = isEmpty ? '--' : String(value);
+  }
+  dl.appendChild(dt);
+  dl.appendChild(dd);
+  return dl;
+}
+function formField(labelText, required, control, isMissing) {
+  const wrap = div(isMissing ? 'form-field field-missing' : 'form-field');
+  const label = document.createElement('label');
+  label.textContent = labelText;
+  if (required) {
+    const star = document.createElement('span');
+    star.className = 'req';
+    star.textContent = '*';
+    label.appendChild(star);
+  }
+  const tag = document.createElement('span');
+  tag.className = 'missing-tag';
+  tag.textContent = isMissing ? '待填写（必填）' : '';
+  label.appendChild(tag);
+  if (isMissing) control.classList.add('input-missing');
+  const syncMissing = () => {
+    if (!required) return;
+    const empty = !String(control.value || '').trim();
+    wrap.classList.toggle('field-missing', empty);
+    control.classList.toggle('input-missing', empty);
+    tag.textContent = empty ? '待填写（必填）' : '';
+  };
+  control.addEventListener('input', syncMissing);
+  control.addEventListener('change', syncMissing);
+  wrap.appendChild(label);
+  wrap.appendChild(control);
+  return wrap;
+}
+function makeInput(type, value, placeholder) {
+  const input = document.createElement('input');
+  input.type = type;
+  input.value = value === null || value === undefined ? '' : String(value);
+  if (placeholder) input.placeholder = placeholder;
+  return input;
+}
+function makeSelect(options, value) {
+  const select = document.createElement('select');
+  for (const opt of options) {
+    const option = document.createElement('option');
+    option.value = opt.value;
+    option.textContent = opt.label;
+    select.appendChild(option);
+  }
+  select.value = value || '';
+  return select;
+}
+function addMemberRow(order, member) {
+  const container = document.getElementById('edit-members');
+  if (!container) return;
+  const row = div('member-row');
+  const surnameVal = member ? member.surname_en : '';
+  const givenVal = member ? member.given_name_en : '';
+  const surname = makeInput('text', surnameVal, '英文姓（必填）');
+  surname.className = surnameVal ? 'member-surname' : 'member-surname input-missing';
+  surname.addEventListener('input', () => surname.classList.toggle('input-missing', !surname.value.trim()));
+  const given = makeInput('text', givenVal, '英文名（必填）');
+  given.className = givenVal ? 'member-given' : 'member-given input-missing';
+  given.addEventListener('input', () => given.classList.toggle('input-missing', !given.value.trim()));
+  const remove = document.createElement('button');
+  remove.className = 'ghost small';
+  remove.textContent = '删除';
+  remove.onclick = () => row.remove();
+  row.appendChild(surname);
+  row.appendChild(given);
+  row.appendChild(remove);
+  container.appendChild(row);
+}
+function renderControlSection(order) {
+  const box = div('section');
+  box.id = 'modal-control-section';
+  const title = document.createElement('h3');
+  const left = document.createElement('span');
+  left.textContent = '抢号操作';
+  const statusBadge = div(`badge ${statusClass(order.status)}`, order.worker_running ? `${order.status_label}（PID ${order.worker_pid}）` : (order.status_label || order.status));
+  title.appendChild(left);
+  title.appendChild(statusBadge);
+  box.appendChild(title);
+
+  const missing = order.required_missing || [];
+  const immediateChecked = isImmediateSelected(order);
+  const row = div('controls');
+
+  const startBtn = document.createElement('button');
+  startBtn.className = 'detail-primary';
+  startBtn.textContent = order.worker_running ? '运行中' : '开始抢号';
+  startBtn.disabled = !!order.worker_running;
+  if (missing.length > 0) startBtn.title = `点击前请确保已填写标红必填项：${missing.join('、')}`;
+  startBtn.onclick = () => startOrder(order.order_id);
+  row.appendChild(startBtn);
+
+  const checkLabel = document.createElement('label');
+  checkLabel.className = 'check-option';
+  const checkbox = document.createElement('input');
+  checkbox.type = 'checkbox';
+  checkbox.id = 'immediate-toggle';
+  checkbox.checked = immediateChecked;
+  checkbox.disabled = !!order.worker_running;
+  checkbox.onchange = () => {
+    immediateSelection.set(order.order_id, checkbox.checked);
+    updateModalControls(order);
+  };
+  checkLabel.appendChild(checkbox);
+  checkLabel.appendChild(document.createTextNode('是否立即'));
+  row.appendChild(checkLabel);
+
+  const stopBtn = document.createElement('button');
+  stopBtn.className = 'danger';
+  stopBtn.textContent = '停止';
+  stopBtn.disabled = !order.worker_running;
+  stopBtn.onclick = () => stopOrder(order.order_id);
+  row.appendChild(stopBtn);
+  box.appendChild(row);
+
+  const note = div('control-note');
+  const startText = order.non_immediate_start_at ? fmtTime(order.non_immediate_start_at) : '待选择目标领馆后确定';
+  const releaseText = order.next_release_at ? fmtTime(order.next_release_at) : '--';
+  const ruleText = order.release_rule ? ` / ${order.release_rule}` : '';
+
+  const line1 = div();
+  const tag1 = document.createElement('strong');
+  tag1.textContent = '立即（勾选“是否立即”）';
+  line1.appendChild(tag1);
+  line1.appendChild(document.createTextNode('：点击“开始抢号”后现在立刻启动真实守候脚本。'));
+  if (immediateChecked) {
+    const cur = document.createElement('span');
+    cur.className = 'active-mode';
+    cur.textContent = ' [当前已选]';
+    line1.appendChild(cur);
+  }
+  note.appendChild(line1);
+
+  const line2 = div();
+  const tag2 = document.createElement('strong');
+  tag2.textContent = '非立即（不勾选“是否立即”）';
+  line2.appendChild(tag2);
+  line2.appendChild(document.createTextNode(`：在目标放号前 15 分钟自动开始；非立即具体开始时间：${startText}（下一次放号：${releaseText}${ruleText}）。`));
+  if (!immediateChecked) {
+    const cur = document.createElement('span');
+    cur.className = 'active-mode';
+    cur.textContent = ' [当前已选]';
+    line2.appendChild(cur);
+  }
+  note.appendChild(line2);
+  box.appendChild(note);
+
+  if (order.worker_running || (order.worker_log_tail && order.worker_log_tail.length)) {
+    const logBox = div('log-box', (order.worker_log_tail || []).join('\n') || '脚本已启动，等待日志输出...');
+    logBox.id = 'worker-log';
+    box.appendChild(logBox);
+  }
+  return box;
+}
+function updateModalControls(order) {
+  const existing = document.getElementById('modal-control-section');
+  if (!existing || !order) return;
+  existing.replaceWith(renderControlSection(order));
+}
+function renderModal() {
+  const modal = document.getElementById('modal');
+  const order = findOrder();
+  if (!order) {
+    modal.hidden = true;
+    selectedOrderId = null;
+    return;
+  }
+  modal.hidden = false;
+  document.getElementById('modal-title').textContent = `${order.user_name} · ${order.region || '领区待填写'}`;
+  document.getElementById('modal-meta').textContent = `${order.order_id} · 目标领馆 ${order.target_post || '待填写'} · 放号时间 ${order.release_rule || '--'} · 成员 ${order.member_count} 人`;
+  const root = document.getElementById('detail');
+  root.replaceChildren();
+
+  const missing = order.required_missing || [];
+  if (missing.length) {
+    root.appendChild(div('banner', `以下必填项待补充（已在下方标红）：${missing.join('、')}。填写并点击“保存资料”后即可点击“开始抢号”。`));
+  }
+
+  root.appendChild(renderControlSection(order));
+
+  const editBox = div('section');
+  const editTitle = document.createElement('h3');
+  editTitle.textContent = '订单与账号资料（带 * 号为必填，未填已标红）';
+  editBox.appendChild(editTitle);
+  const formGrid = div('form-grid');
+
+  const usernameInput = makeInput('text', order.username, '账号用户名（必填）');
+  usernameInput.id = 'edit-username';
+  formGrid.appendChild(formField('账号用户名', true, usernameInput, !order.username));
+
+  const passwordInput = makeInput('text', order.password, '未设置（必填）');
+  passwordInput.id = 'edit-password';
+  formGrid.appendChild(formField('登录密码', true, passwordInput, !order.password));
+
+  const visaInput = makeInput('text', order.visa_type, '如 B1/B2');
+  visaInput.id = 'edit-visa-type';
+  formGrid.appendChild(formField('签证类型', false, visaInput, false));
+
+  const postSelect = makeSelect([{value: '', label: '待填写（必填）'}].concat(POSTS.map(p => ({value: p, label: p}))), order.target_post);
+  postSelect.id = 'edit-post';
+  formGrid.appendChild(formField('目标领馆', true, postSelect, !order.target_post));
+
+  const releaseInput = makeInput('text', order.release_rule || '--', '');
+  releaseInput.readOnly = true;
+  releaseInput.id = 'edit-release-rule';
+  releaseInput.style.background = '#f1f5f9';
+  postSelect.addEventListener('change', () => {
+    releaseInput.value = POST_RULES[postSelect.value] || '--';
+  });
+  formGrid.appendChild(formField('放号时间', false, releaseInput, false));
+
+  const profileSelect = makeSelect([
+    {value: '', label: '待填写（必填）'},
+    {value: 'persistent', label: 'persistent'},
+    {value: 'fresh', label: 'fresh'}
+  ], order.profile_mode);
+  profileSelect.id = 'edit-profile-mode';
+  formGrid.appendChild(formField('profile_mode', true, profileSelect, !['persistent', 'fresh'].includes(order.profile_mode)));
+
+  const dateStartInput = makeInput('text', order.date_range_start, 'YYYY-MM-DD（可选）');
+  dateStartInput.id = 'edit-date-start';
+  formGrid.appendChild(formField('日期范围开始', false, dateStartInput, false));
+
+  const dateEndInput = makeInput('text', order.date_range_end, 'YYYY-MM-DD（可选）');
+  dateEndInput.id = 'edit-date-end';
+  formGrid.appendChild(formField('日期范围结束', false, dateEndInput, false));
+
+  const timePartsWrap = div('form-field');
+  const timePartsLabel = document.createElement('label');
+  timePartsLabel.textContent = '时段偏好（可选，不选表示全天）';
+  timePartsWrap.appendChild(timePartsLabel);
+  const timePartsRow = div('controls');
+  const curParts = new Set(order.time_parts || []);
+  for (const [val, txt] of [['morning', '上午'], ['afternoon', '下午']]) {
+    const lbl = document.createElement('label');
+    lbl.className = 'check-option';
+    const cb = document.createElement('input');
+    cb.type = 'checkbox';
+    cb.className = 'edit-time-part';
+    cb.value = val;
+    cb.checked = curParts.has(val);
+    lbl.appendChild(cb);
+    lbl.appendChild(document.createTextNode(txt));
+    timePartsRow.appendChild(lbl);
+  }
+  timePartsWrap.appendChild(timePartsRow);
+  formGrid.appendChild(timePartsWrap);
+
+  const timeRangesInput = makeInput('text', (order.time_ranges || []).join(', '), '如 08:00-10:00, 14:00-16:00（可选）');
+  timeRangesInput.id = 'edit-time-ranges';
+  formGrid.appendChild(formField('自定义时段范围', false, timeRangesInput, false));
+
+  const blacklistInput = makeInput('text', (order.blacklist || []).join(', '), '如 2027-01-10, 2027-01-15（可选）');
+  blacklistInput.id = 'edit-blacklist';
+  formGrid.appendChild(formField('排除日期（黑名单）', false, blacklistInput, false));
+
+  const proxyUserInput = makeInput('text', order.proxy_user, '代理用户名（必填）');
+  proxyUserInput.id = 'edit-proxy-user';
+  formGrid.appendChild(formField('代理用户名', true, proxyUserInput, !order.proxy_user));
+
+  const proxyPassInput = makeInput('text', order.proxy_pass, '代理密码（必填）');
+  proxyPassInput.id = 'edit-proxy-pass';
+  formGrid.appendChild(formField('代理密码', true, proxyPassInput, !order.proxy_pass));
+
+  editBox.appendChild(formGrid);
+
+  const memberMissing = !order.member_ready;
+  const memberWrap = div(memberMissing ? 'form-field field-missing' : 'form-field');
+  memberWrap.style.marginTop = '12px';
+  const memberLabel = document.createElement('label');
+  memberLabel.textContent = '成员英文姓名';
+  const memberStar = document.createElement('span');
+  memberStar.className = 'req';
+  memberStar.textContent = '*';
+  memberLabel.appendChild(memberStar);
+  if (memberMissing) {
+    const tag = document.createElement('span');
+    tag.className = 'missing-tag';
+    tag.textContent = '待填写（必填）';
+    memberLabel.appendChild(tag);
+  }
+  memberWrap.appendChild(memberLabel);
+  const memberContainer = div();
+  memberContainer.id = 'edit-members';
+  memberWrap.appendChild(memberContainer);
+  const addMemberBtn = document.createElement('button');
+  addMemberBtn.className = 'ghost small';
+  addMemberBtn.textContent = '添加成员';
+  addMemberBtn.onclick = () => addMemberRow(order, null);
+  memberWrap.appendChild(addMemberBtn);
+  editBox.appendChild(memberWrap);
+
+  const qaMembers = (order.members && order.members.length) ? order.members : [{surname_en: '', given_name_en: ''}];
+  memberContainer.replaceChildren();
+  for (const m of qaMembers) addMemberRow(order, m);
+
+  const qaWrap = div('form-field');
+  qaWrap.style.marginTop = '12px';
+  const qaLabel = document.createElement('label');
+  qaLabel.textContent = '安全问题答案';
+  const qaStar = document.createElement('span');
+  qaStar.className = 'req';
+  qaStar.textContent = '*';
+  qaLabel.appendChild(qaStar);
+  qaWrap.appendChild(qaLabel);
+  const qaContainer = div();
+  qaContainer.id = 'edit-qa';
+  qaWrap.appendChild(qaContainer);
+  editBox.appendChild(qaWrap);
+  for (const qa of order.security_questions || []) {
+    const input = makeInput('text', qa.answer, '未填写（必填）');
+    input.className = 'sec-answer';
+    input.dataset.question = qa.question;
+    qaContainer.appendChild(formField(qa.question, true, input, !qa.answer));
+  }
+
+  const saveRow = div('save-row');
+  const saveBtn = document.createElement('button');
+  saveBtn.className = 'detail-primary';
+  saveBtn.textContent = '保存资料';
+  saveBtn.onclick = () => saveProfile(order.order_id);
+  saveRow.appendChild(saveBtn);
+  const feedback = div('note', '保存后写回 config.json / secrets.env（0600）。');
+  feedback.id = 'save-feedback';
+  saveRow.appendChild(feedback);
+  editBox.appendChild(saveRow);
+  root.appendChild(editBox);
+}
+function openDetail(orderId) {
+  selectedOrderId = orderId;
+  renderRows();
+  renderModal();
+}
+function closeDetail() {
+  selectedOrderId = null;
+  document.getElementById('modal').hidden = true;
+  renderRows();
+}
+async function startOrder(orderId) {
+  const saved = await saveProfile(orderId, {silent: true});
+  if (!saved) return;
+  const order = findOrder();
+  const immediate = order ? isImmediateSelected(order) : false;
+  const resp = await fetch('/api/action', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    cache: 'no-store',
+    body: JSON.stringify({order_id: orderId, action: 'start', immediate}),
+  });
+  const data = await resp.json();
+  if (!data.ok) {
+    alert(data.error || '启动失败');
+    return;
+  }
+  orders = data.orders || [];
+  renderSummary();
+  renderRows();
+  updateModalControls(findOrder());
+}
+async function stopOrder(orderId) {
+  const resp = await fetch('/api/action', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    cache: 'no-store',
+    body: JSON.stringify({order_id: orderId, action: 'stop'}),
+  });
+  const data = await resp.json();
+  if (!data.ok) {
+    alert(data.error || '停止失败');
+    return;
+  }
+  orders = data.orders || [];
+  renderSummary();
+  renderRows();
+  updateModalControls(findOrder());
+}
+async function saveProfile(orderId, opts) {
+  const profile = {};
+  profile.username = document.getElementById('edit-username').value.trim();
+  profile.visa_type = document.getElementById('edit-visa-type').value.trim();
+  profile.target_post = document.getElementById('edit-post').value;
+  profile.profile_mode = document.getElementById('edit-profile-mode').value;
+  profile.date_start = document.getElementById('edit-date-start').value.trim();
+  profile.date_end = document.getElementById('edit-date-end').value.trim();
+  profile.time_parts = Array.from(document.querySelectorAll('.edit-time-part:checked')).map(cb => cb.value);
+  profile.time_ranges = document.getElementById('edit-time-ranges').value.trim();
+  profile.blacklist = document.getElementById('edit-blacklist').value.trim();
+  profile.proxy_user = document.getElementById('edit-proxy-user').value.trim();
+  profile.proxy_pass = document.getElementById('edit-proxy-pass').value.trim();
+  profile.members = Array.from(document.querySelectorAll('#edit-members .member-row')).map(row => ({
+    surname_en: row.querySelector('.member-surname').value.trim(),
+    given_name_en: row.querySelector('.member-given').value.trim(),
+  }));
+  const passwordInput = document.getElementById('edit-password');
+  if (passwordInput.value.trim()) profile.password = passwordInput.value.trim();
+  const answers = {};
+  for (const input of document.querySelectorAll('#edit-qa .sec-answer')) {
+    const val = input.value.trim();
+    if (val) answers[input.dataset.question] = val;
+  }
+  if (Object.keys(answers).length) profile.security_answers = answers;
+  const resp = await fetch('/api/action', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    cache: 'no-store',
+    body: JSON.stringify({order_id: orderId, action: 'update_profile', profile}),
+  });
+  const data = await resp.json();
+  if (!data.ok) {
+    const fb = document.getElementById('save-feedback');
+    if (fb) { fb.className = 'save-err'; fb.textContent = data.error || '保存失败'; }
+    if (opts && opts.silent) alert(data.error || '保存失败');
+    return false;
+  }
+  orders = data.orders || [];
+  renderSummary();
+  renderRows();
+  renderModal();
+  const fb = document.getElementById('save-feedback');
+  if (fb && !(opts && opts.silent)) { fb.className = 'save-ok'; fb.textContent = '已保存'; }
+  return true;
+}
+async function refresh() {
+  const resp = await fetch('/api/orders', {cache: 'no-store'});
+  const data = await resp.json();
+  orders = data.orders || [];
+  renderSummary();
+  renderRows();
+  if (selectedOrderId) updateModalControls(findOrder());
+}
+refresh();
+setInterval(refresh, 1000);
+</script>
+</body>
+</html>
+
+"""
+
+
+class AdminHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    store: RealAdminStore
+
+    def log_message(self, format, *args):
+        return
+
+    def _send_bytes(self, code: int, body: bytes, content_type: str, *, head: bool = False) -> None:
+        self.send_response(code)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.end_headers()
+        if not head and body:
+            self.wfile.write(body)
+
+    def _send_json(self, code: int, payload: dict[str, Any], *, head: bool = False) -> None:
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        self._send_bytes(code, body, "application/json; charset=utf-8", head=head)
+
+    def _read_json(self) -> dict[str, Any]:
+        length = int(self.headers.get("Content-Length") or "0")
+        if length <= 0:
+            return {}
+        raw = self.rfile.read(length)
+        try:
+            data = json.loads(raw.decode("utf-8"))
+        except (ValueError, UnicodeDecodeError):
+            return {}
+        return data if isinstance(data, dict) else {}
+
+    def _orders_payload(self) -> dict[str, Any]:
+        return {
+            "orders": self.store.snapshot(),
+            "server_time": _now_iso(),
+            "load_error": self.store.load_error,
+        }
+
+    def do_GET(self) -> None:
+        path = (self.path or "/").split("?", 1)[0]
+        if path == "/":
+            self._send_bytes(200, ADMIN_HTML.encode("utf-8"), "text/html; charset=utf-8")
+            return
+        if path == "/api/orders":
+            self._send_json(200, self._orders_payload())
+            return
+        self._send_json(404, {"ok": False, "error": "not found"})
+
+    def do_HEAD(self) -> None:
+        path = (self.path or "/").split("?", 1)[0]
+        if path == "/":
+            self._send_bytes(200, ADMIN_HTML.encode("utf-8"), "text/html; charset=utf-8", head=True)
+            return
+        if path == "/api/orders":
+            self._send_json(200, self._orders_payload(), head=True)
+            return
+        self._send_json(404, {"ok": False, "error": "not found"}, head=True)
+
+    def do_POST(self) -> None:
+        path = (self.path or "").split("?", 1)[0]
+        if path != "/api/action":
+            self._send_json(404, {"ok": False, "error": "not found"})
+            return
+        payload = self._read_json()
+        action = str(payload.get("action") or "")
+        if action == "reload":
+            self.store.reload()
+            self._send_json(200, {"ok": True, "orders": self.store.snapshot()})
+            return
+        order_id = str(payload.get("order_id") or "")
+        if not order_id:
+            self._send_json(400, {"ok": False, "error": "缺少 order_id"})
+            return
+        if action in {"update_profile", "update"}:
+            ok, error, code = self.store.update_profile(order_id, payload.get("profile"))
+            if not ok:
+                self._send_json(code, {"ok": False, "error": error})
+                return
+            self._send_json(200, {"ok": True, "orders": self.store.snapshot()})
+            return
+        if action == "start":
+            ok, error, code = self.store.start_worker(order_id, immediate=bool(payload.get("immediate")))
+            if not ok:
+                self._send_json(code, {"ok": False, "error": error})
+                return
+            self._send_json(200, {"ok": True, "orders": self.store.snapshot()})
+            return
+        if action == "stop":
+            ok, error, code = self.store.stop_worker(order_id)
+            if not ok:
+                self._send_json(code, {"ok": False, "error": error})
+                return
+            self._send_json(200, {"ok": True, "orders": self.store.snapshot()})
+            return
+        self._send_json(400, {"ok": False, "error": "未知 action"})
+
+    def __getattr__(self, name: str):
+        if name.startswith("do_"):
+            def _method_not_allowed(*args, **kwargs):
+                self.send_response(405)
+                self.send_header("Allow", "GET, HEAD, POST")
+                self.send_header("Content-Length", "0")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.end_headers()
+            return _method_not_allowed
+        raise AttributeError(name)
+
+
+def create_server(port: int = DEFAULT_PORT, host: str = "127.0.0.1",
+                  instances_path: str | Path | None = None):
+    if host != "127.0.0.1":
+        raise ValueError("管理台仅允许绑定 127.0.0.1")
+    store = RealAdminStore(instances_path)
+    handler_cls = type("_AdminHandler", (AdminHandler,), {"store": store})
+    server = ThreadingHTTPServer((host, port), handler_cls)
+    server.usvisa_store = store
+    return server
+
+
+def main(argv: list[str] | None = None) -> int:
+    argv = list(sys.argv[1:] if argv is None else argv)
+    port = DEFAULT_PORT
+    instances_path: str | None = None
+    if "--port" in argv:
+        try:
+            port = int(argv[argv.index("--port") + 1])
+        except (IndexError, ValueError):
+            print("参数错误: --port 必须为整数", file=sys.stderr)
+            return 1
+    if "--instances" in argv:
+        try:
+            instances_path = argv[argv.index("--instances") + 1]
+        except IndexError:
+            print("参数错误: --instances 缺少路径", file=sys.stderr)
+            return 1
+    if port < 0 or port > 65535:
+        print("参数错误: --port 超出范围", file=sys.stderr)
+        return 1
+    try:
+        server = create_server(port=port, instances_path=instances_path)
+    except OSError as exc:
+        if getattr(exc, "errno", None) == errno.EADDRINUSE:
+            print(f"端口 {port} 已被占用，请关闭占用进程或换端口：--port {port + 1}", file=sys.stderr)
+            return 1
+        print(f"管理台启动失败: {exc}", file=sys.stderr)
+        return 1
+    actual_port = server.server_address[1]
+    server_thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True)
+    server_thread.start()
+    print(f"美签守候 V4 管理台: 127.0.0.1:{actual_port}", flush=True)
+    try:
+        while True:
+            server_thread.join(1.0)
+            if not server_thread.is_alive():
+                break
+    except KeyboardInterrupt:
+        pass
+    finally:
+        try:
+            server.shutdown()
+        except Exception:
+            pass
+        try:
+            server.server_close()
+        except Exception:
+            pass
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

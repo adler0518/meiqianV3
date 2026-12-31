@@ -1,0 +1,16 @@
+# Local instance configs & secrets (never commit)
+instances/
+instances.json
+secrets.env
+*.env
+!*.env.example
+
+# Runtime artifacts
+runs/
+probes/
+
+# Python & OS
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.DS_Store

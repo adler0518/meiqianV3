@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>安排面签</title>
+<style>
+body{font-family:sans-serif;margin:16px}
+.hidden{display:none!important}
+</style>
+
+</head>
+<body>
+
+<main>
+<h1>安排面签</h1>
+<div class="members"><h3>团体成员</h3><ul><li>TEST USER</li></ul></div>
+<div class="schedule-panel">
+<select id="post" name="post"><option value="sh" selected>上海</option></select>
+<h2>Calendar</h2>
+<label for="datepick">日期 (YYYY/MM/DD)</label>
+<input id="datepick" class="hasDatepicker" aria-controls="ui-datepicker-div" value="">
+<div id="ui-datepicker-div" class="hidden"><table><tbody><tr><td data-year="2027" data-month="0"><a href="#" aria-label="2027-01-12">12</a></td></tr></tbody></table></div>
+<button type="button" data-submit>提交</button>
+</div>
+</main>
+<script>
+document.getElementById('datepick').addEventListener('click', function(){
+  document.getElementById('ui-datepicker-div').classList.remove('hidden');
+  window.__opened = (window.__opened || 0) + 1;
+});
+</script>
+
+</body>
+</html>

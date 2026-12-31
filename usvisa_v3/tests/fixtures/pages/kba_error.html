@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>Security Questions</title>
+<style>
+body{font-family:sans-serif;margin:16px}
+.hidden{display:none!important}
+</style>
+
+</head>
+<body>
+
+<main>
+<h1>Security Questions</h1>
+<div class="validation-summary-errors" role="alert">Your answers did not match our records</div>
+<form>
+<p id="kbq1">What is your pet name?</p>
+<input id="kba1_response" type="text">
+<button id="continue" type="submit">Continue</button>
+</form>
+</main>
+<script>
+(function(){
+  window.__continueClicks = 0;
+  var btn = document.getElementById('continue');
+  if (btn) btn.addEventListener('click', function(e){ e.preventDefault(); window.__continueClicks += 1; });
+})();
+</script>
+
+</body>
+</html>

@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>Sign In</title>
+<style>
+body{font-family:sans-serif;margin:16px}
+.hidden{display:none!important}
+</style>
+
+</head>
+<body>
+
+<main>
+<h1>Sign In</h1>
+<form>
+<input id="signInName" type="text">
+<input id="password" type="password">
+<div id="captchaHolder"></div>
+<button id="continue" type="submit">Continue</button>
+</form>
+</main>
+<script>
+(function(){
+  window.__continueClicks = 0;
+  var btn = document.getElementById('continue');
+  btn.addEventListener('click', function(e){ e.preventDefault(); window.__continueClicks += 1; });
+  document.getElementById('password').addEventListener('input', function(){
+    if (!document.getElementById('captchaInput')) {
+      var holder = document.getElementById('captchaHolder');
+      var inp = document.createElement('input');
+      inp.id = 'captchaInput'; inp.name = 'captchaInput'; inp.placeholder = '验证码';
+      holder.appendChild(inp);
+    }
+  });
+})();
+</script>
+
+</body>
+</html>

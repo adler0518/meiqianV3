@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>安排预约</title>
+<style>
+body{font-family:sans-serif;margin:16px}
+.hidden{display:none!important}
+</style>
+
+</head>
+<body>
+
+<main>
+<h1>安排预约</h1>
+<div class="members"><h3>团体成员</h3><ul><li>TEST USER</li></ul></div>
+<div class="schedule-panel">
+<select id="post" name="post"><option value="sh" selected>上海</option></select>
+<h2>Calendar</h2>
+<div class="ui-datepicker-title" aria-label="2027-02">2027-02</div>
+<a href="#" class="ui-datepicker-next" aria-label="Next month">Next</a>
+<table><tbody><tr><td><span>2027-02 无</span></td></tr></tbody></table>
+</div>
+</main>
+<script>
+document.querySelector('.ui-datepicker-next').addEventListener('click', function(e){ e.preventDefault(); window.__nextClicked = (window.__nextClicked || 0) + 1; });
+</script>
+
+</body>
+</html>

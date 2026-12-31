@@ -1,0 +1,11 @@
+{
+  "version": 1,
+  "instances": [
+    {
+      "id": "default",
+      "enabled": true,
+      "config": "config.example.json",
+      "secrets": "secrets.env.example"
+    }
+  ]
+}

@@ -1,0 +1,60 @@
+{
+  "account": {
+    "username": "your-account@example.com",
+    "security_answers": {
+      "your_security_question": "CHANGE_ME"
+    }
+  },
+  "profile_mode": "persistent",
+  "proxy": {
+    "pass_mode": "base",
+    "session": "per_run",
+    "country": "us",
+    "lifetime_minutes": 180,
+    "max_session_minutes": 150
+  },
+  "posts": [
+    "上海"
+  ],
+  "date_range": {
+    "start": "",
+    "end": ""
+  },
+  "blacklist": [],
+  "members": [
+    {
+      "surname_en": "SAMPLE",
+      "given_name_en": "USER"
+    }
+  ],
+  "time_prefs": {
+    "parts": [],
+    "ranges": []
+  },
+  "release_overrides": {},
+  "reschedule": {
+    "enabled": false
+  },
+  "pacing": {
+    "ready_lead_minutes": 15,
+    "warmup_minutes": 5,
+    "release_window_seconds": 30,
+    "poll_interval_seconds": 300,
+    "poll_jitter_seconds": 30,
+    "night_rest": {
+      "enabled": true,
+      "start": "23:00",
+      "end": "07:00"
+    },
+    "jitter": true,
+    "manual_start": false,
+    "start_mode": "immediate",
+    "only_in_release_window": false
+  },
+  "runtime": {
+    "evidence_retention_days": 30,
+    "alert_repeat_seconds": 30,
+    "alert_max_repeats": 20,
+    "window_on_exit": "close"
+  }
+}

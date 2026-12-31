@@ -1,0 +1,1594 @@
+# 美签放号守候与自动预约小工具（V3）· 技术方案设计
+
+> 版本：V3（按 Round 2 对抗评审修订，待复审）
+> 对应需求：`docs/requirements.md`（定稿，2026-12-29）
+> 设计输入事实：`/Users/liuli/github/meiqian` 现有代码（只读核实，见 §18）
+> 约束：单机单人 macOS；全部预约站访问只走固定代理，绝不直连/家宽；人机验证与 OTP 一律人工；本文不执行任何真实官网/代理操作
+
+**V3 相对 V2 的关键修订（Round 2：TD2-01～TD2-19）**：`Page.get`/`wait_after_action` 增加新文档身份校验（旧 DOM 不再被当作刷新完成）；删除窗口内 `select_post`，`late_recovered` 仅允许在已固定 target 上 1 次 `page.get`，领馆不符即暂停；`appointment_status` 的 `no_appointment` 改为经 P-4 校准的正面空状态证据，未校准/未知模板一律 `indeterminate` 并暂停；窗口级 `release_state` 持久化到 `state/release_state.json`（发起导航前 fsync 置位），跨重启保持"每窗口至多 1 次导航、失败不二次刷新"；Relay 统一 `RLock`+`Condition(lock)` 并在锁内 `wait`；登录条款改为 Python 状态机 + `Page.real_click` 真实 CDP 点击（每次 `run_js`≤5s，45/60 秒总时限在 Python 侧）；离线真实 JS 测试台通过仅测试 payload 携带的 `test_origin` 放行 loopback；`route` 在首个日历样本处固化并持久化，确认页无 `route_verified=true` 不得判成功；其余 P2（新鲜启动 vs 恢复判定、确认入口 selector、预点击 `access/payment_gate`、`release_ok` 置位、改签 `verify_current` 非破坏性、预填一致重试、移除 `set_upstream`、夜间端点、切换间隔配置约束、多窗口 missed、测试映射）见 `docs/reviews/technical-design-round-2-response.md`。
+
+**V2 相对 V1 的关键修订**（保留）：筛选改为与 `worker.py` 一致的"选中日期→取该日时段→无合适时段 `skipped` 跳下一日期"状态机；`calendar.js`/`login.js` 调用契约与 `Rule.post_en` 明确化；确认页返回规范化 `post`/`route`；Relay 增加单调时钟 `set_lease`；`Page.get` 等待页面就绪；双领馆 T-15 切换落地；P-3 探针增加 `modifies_application` 等校验字段；时钟改为低 uncertainty 锚点 + 可靠下界触发；登录 `home` 判据改为认证正信号；`late_recovered` 触发条件按需求 §8.7 重写；离线测试增加真实 JS 执行层；改签提交前核对时序/双源字段修正；睡眠唤醒检测；跨线程状态快照。
+
+---
+
+## 1. 设计目标与原则
+
+1. **严格对齐定稿需求**：逐条实现 `docs/requirements.md` §3~§14；需求未写明的行为只在本文"设计决策"中补充并标注理由。
+2. **移植而非跨项目依赖**：V3 是独立工程（`/Users/liuli/github/meiqianv3`），运行时不 `import meiqian`。需要复用的 meiqian 模块**复制进 V3 后改造**，保持文件名/函数名可对照，便于审计。
+3. **默认安全，异常即停**：所有等待/重试有上限；页面网络错误单次即暂停；出口异常立即 `relay.stop()`；提交前先落盘意图；结果不明只读核对、绝不重复提交。
+4. **主循环单线程 + 独立守护线程**：业务状态机跑在一个主循环里（每 tick 处理墙钟/预算/夜间/出口/睡眠检测/暂停），出口采样、Relay、提醒重复、stdin 输入各自独立线程；跨线程共享数据用锁保护不可变快照。
+5. **可离线测试**：浏览器/时钟/输入/提醒/代理探测通过接口注入；核心逻辑可在无网络、无真实 Chrome 的临时目录回归；另有本地 mock 站点用真实 Chrome 执行被改造的 `calendar.js`/`login.js`。
+
+---
+
+## 2. 技术栈、运行形态与目录结构
+
+### 2.1 运行形态
+
+- 入口：`python -m usvisa_v3 --config <config.json> --secrets <secrets.env>`
+- 解释器：Python 3.10+；依赖：`DrissionPage`、`requests`、`psutil`（沿用 meiqian 依赖，无新增第三方库）。
+- 平台：macOS（系统通知用 `osascript`，防休眠用 `caffeinate`，断言确认用 `pmset -g assertions`）。
+- 单进程；退出码：`0` 成功/正常停止；`1` 自检失败或熔断退出；`2` 暂停后人工退出（状态已保存）。
+
+### 2.2 目录结构
+
+```
+meiqianv3/
+├── docs/                         # 需求、评审、技术方案（已有）
+├── usvisa_v3/
+│   ├── __main__.py               # 入口
+│   ├── cli.py                    # 参数解析、退出码、顶层异常处理
+│   ├── config.py                 # 配置/凭据解析与校验（Secrets repr=False）
+│   ├── probes.py                 # 探针归档门槛 P-1..P-4
+│   ├── paths.py                  # 工作根目录、runs/state/profiles 布局与权限
+│   ├── locks.py                  # 单实例 flock、profile 锁、残留自有 Chrome 清理
+│   ├── clock.py                  # 单调时钟 + 服务器时间锚点（低 uncertainty）
+│   ├── power.py                  # caffeinate 启动、存活与 pmset 断言检查
+│   ├── redact.py                 # 脱敏器
+│   ├── evidence.py               # 运行目录、日志、截图/文本、原子写（fsync 边界）
+│   ├── state.py                  # 持久状态 state.json（done/意图/改签双源）
+│   ├── status.py                 # status.json 发布（1s 心跳，无 fsync）
+│   ├── proxy.py                  # 代理配置解析、IPRoyal 密码内存拼接
+│   ├── relay.py                  # 移植 meiqian Relay + set_lease（monotonic）
+│   ├── egress.py                 # 出口两次采样、60s 监控线程、不可变快照
+│   ├── browser.py                # 可见 Chrome 启动/清理/Page 封装/多参 run_js
+│   ├── gates.py                  # 渲染页分类（移植 site_check.classify_page + 1015 兜底）
+│   ├── login.js                  # 登录/验证/条款/KBA/OTP 页面检查与受限动作
+│   ├── login.py                  # 登录状态机 + KBA 匹配
+│   ├── calendar.js               # 移植 meiqian calendar.js + 多领馆/高亮/既有预约扩展
+│   ├── filter.py                 # Rule + 多日期/时段筛选状态机（skipped_days）
+│   ├── route.py                  # RouteState/RouteTracker（首次日历路径固化、持久化、冲突检测）
+│   ├── releases.py               # 移植 release.py + 夜间校验 + 多领馆目标计算
+│   ├── scheduler.py              # 守候节奏（就位/预热/放号/快速读页/低频/夜间/恢复）
+│   ├── budget.py                 # 会话预算与 lifetime 硬上限
+│   ├── booker.py                 # 命中→选中→意图→提交→只读核对→成功收尾
+│   ├── reschedule.py             # 改签适配器（P-2 门槛）、双源状态、统一结果评估
+│   ├── alerts.py                 # 系统通知/声音/终端/重复提醒/夜间静默/延迟汇总
+│   ├── manual.py                 # 人工验证门（置前 + 检测恢复）
+│   ├── input_port.py             # stdin 回车确认/恢复（可注入）
+│   ├── main_loop.py              # 全局主循环与状态分派
+│   └── tests/                    # 离线回归（见 §19）
+├── config.example.json
+├── secrets.env.example
+├── probes/                       # P-1..P-4 归档（用户执行探针后写入）
+└── runs/                         # 运行证据（700/600，30 天清理）
+```
+
+### 2.3 工作根目录与权限（`paths.py`）
+
+默认工作根 = `--workdir`（缺省为仓库根 `meiqianv3/`）：
+
+```
+<workdir>/
+  state/state.json               0600  持久状态（跨运行，含 route_state）
+  state/release_state.json       0600  窗口级放号调度持久状态（跨重启，见 §4.3）
+  state/run.lock                 0600  单实例 flock
+  profiles/persistent/           0700  profile_mode=persistent
+  runs/<YYYYMMDD-HHMMSS>/        0700  本次运行
+    status.json                  0600  实时状态
+    run.log                      0600  脱敏日志
+    events.jsonl                 0600  结构化事件
+    screenshots/*.png            0600
+    page/*.txt                   0600
+    state.json                   0600  最终状态副本（成功/暂停/停止时写）
+    confirmation.json/.txt       0600
+    profile/                     0700  profile_mode=fresh（运行结束删除）
+  probes/P-<n>.json              0600  探针归档
+```
+
+- 创建目录后显式 `os.chmod(dir, 0o700)`、文件 `0o600`（不受 umask 影响）；启动校验 `config.json`/`secrets.env` 若 `mode & 0o077 != 0` → 自检失败并提示 `chmod 600`。
+- 启动时清理 `runs/*` 中修改时间超过 `evidence_retention_days`（默认 30）的目录，仅限自己 `runs/` 下。
+
+---
+
+## 3. 总体架构与线程模型
+
+```
+┌────────────────────────────── 主进程 ──────────────────────────────┐
+│ MainLoop（主线程，tick ≤1s；快速读页期 0.2~0.5s）                    │
+│  global_guards(): 停止信号 / 预算+硬上限 / 睡眠唤醒检测 /            │
+│                   EgressSnapshot.breaker / 夜间标志 / caffeinate     │
+│  state dispatch: FIRST_SCREEN → LOGIN → RECOVERY → WATCH → HIT →    │
+│                  SUBMITTING → VERIFYING → DONE / PAUSED / MANUAL    │
+└───────┬───────────────┬────────────────┬───────────────┬────────────┘
+        │               │                │               │
+   EgressMonitor    AlertWorker     InputReader     Relay 线程
+   (线程,60s采样,    (线程,30s重复,    (线程,stdin      (accept/转发 +
+    锁内更新不可变    上限20次,夜间    回车→ack/恢复)   set_lease 租约
+    EgressSnapshot,   静默+延迟队列)                     看守线程)
+    IP变化/stale/
+    lease到期→stop)      │
+        │               ▼
+        │          osascript 通知+声音 / 终端日志
+        ▼
+   Chrome 子进程（可见，专用 profile，--proxy-server=127.0.0.1:<relay.port>）
+   caffeinate 子进程（-dimsu -w <主进程pid>）
+```
+
+- **主循环不做阻塞等待**：人工验证、暂停、预热/放号时刻都以"状态 + 每 tick 检查条件"实现，预算、夜间、出口、睡眠检测最迟 1 个 tick 内生效。
+- **跨线程数据**：
+  - `EgressMonitor` 与主循环通过 `threading.Lock` 保护**不可变** `EgressSnapshot`（整个对象原子替换），时钟锚点同样用不可变 `ClockAnchor` 原子替换（§6.2、§7.3）。
+  - 主循环动作前统一调用 `PageGuard.require_safe()`：检查 `relay.alive()`、无 breaker、`egress.fresh(monotonic())`、未检测到睡眠；任一不满足抛 `BreakerError`。
+- **所有页面 JS 调用**统一走 `Page.run_js_raw(script, *args, timeout=5)`：捕获 `ContextLostError/WaitTimeoutError/RuntimeError/TimeoutError` 返回 `None`（不把参数/异常原文写入日志），由状态机按"本次回复丢失"处理。**任何 JS 动作都不得包含长等待/轮询**（条款页 45/60 秒等待由 Python 状态机分步轮询，`Page.real_click` 真实 CDP 点击单次≤5 秒，见 §9.1/§9.3）。
+
+---
+
+## 4. 运行状态与数据模型
+
+### 4.1 `state/state.json`（持久状态，跨运行）
+
+原子写（临时文件 + `fsync` + `os.replace` + 目录 `fsync`，`state.py`）：
+
+```json
+{
+  "version": 1,
+  "phase": "idle | watching | paused | done",
+  "account_fingerprint": "sha256:<16 hex>",
+  "official_booking": null,
+  "pending_intent": null,
+  "reschedule": null,
+  "route_state": {"route": "auto", "verified": false, "observed_title_route": "", "source": null, "recorded_at": null},
+  "done_at": null,
+  "last_run_id": "<uuid>",
+  "history": [{"at": "...", "event": "done|reschedule_success|intent_created|intent_cleared", "summary": "..."}]
+}
+```
+
+- `official_booking`：`{action:"book"|"reschedule", post, members:[...], date, time_slot, reference, route, confirmed_at, evidence_dir}`
+- `route_state`（跨运行保留，修 TD2-08）：`route ∈ {"auto","interview","waiver"}`，`auto` 仅表示尚未核实、**永不作为已核实路径参与成功判定**；`verified=true` 时 `route` 必须为 `interview|waiver`；`observed_title_route` 记录首次日历标题观察（`""` 表示 generic）；`source ∈ {"calendar_first","p4_calibration",null}`。仅在首次得到明确日历/空日历样本（或 P-4 generic 校准）时原子写入并 fsync。
+- `pending_intent`（点击提交前写入、成功/明确未点击前不清除）：
+  ```json
+  {"id":"<uuid>","action":"book|reschedule","previous_reference":"仅改签有","post":"上海",
+   "members":["LI TEST"],"date":"2027-01-12","time_slot":"08:45","created_at":"<iso>",
+   "criteria_fingerprint":"<sha256>","run_id":"<uuid>"}
+  ```
+- `reschedule`（仅改签，bootstrap 后状态为准）：
+  ```json
+  {"current_appointment":{"post":"上海","date":"2027-03-10","time_slot":"09:00","reference":"ABC123","members":["LI TEST"]},
+   "reschedules_remaining":2,
+   "bootstrap_from_config_at":"<iso>"}
+  ```
+- `phase=done` 为终态：再次启动最先检查到它 → 打印已完成并退出（不比对配置、不打开浏览器）。
+
+### 4.2 `runs/<ts>/status.json`（每次运行一个）
+
+原子写（心跳 1 秒，`fsync=False`；字段变化立即写），字段满足需求 §12.5：
+
+```json
+{
+  "version": 1, "run_id": "...", "pid": 123, "started_at": "...", "updated_at": "...",
+  "state": "SELF_CHECK|FIRST_SCREEN|LOGIN|RECOVERY|READY_CHECK|WATCH|FAST_READ|HIT|SUBMITTING|VERIFYING|MANUAL_WAIT|PAUSED|WAITING_START|STOPPING|DONE|STOPPED",
+  "step": "当前步骤说明", "detail": "可读详情（就位/人工等待时含距放号剩余时间）",
+  "posts": ["上海"], "target_post": "上海", "members": ["LI TEST"],
+  "route": "interview|waiver|null", "route_verified": false,
+  "egress_ip": "1.2.3.4", "initial_egress_ip": "1.2.3.4", "expected_egress_ip": "1.2.3.4",
+  "egress_country": "US", "egress_checked_at": "...", "egress_valid_until": "...", "egress_state": "verified|stale|mismatch|unavailable",
+  "budget_expires_at": "...", "lifetime_hard_cap_at": "...", "run_elapsed_seconds": 123,
+  "night_rest_active": false, "next_release_at": "...", "next_release_post": "上海",
+  "release_at": "...|null", "last_release_at": null, "missed_release_at": null,
+  "missed_releases": [], "late_recovered": false, "late_recovered_at": null,
+  "intent_pending": false, "manual_since": null, "manual_reason": null,
+  "last_error": null, "last_screenshot": null,
+  "caffeinate_pid": 456, "caffeinate_ok": true, "clock_offset_ms": 12, "clock_uncertainty_ms": 600,
+  "reschedule": null, "highlight": null
+}
+```
+
+- 脱敏后写入；不含密码/答案/OTP/代理密码/表单输入值。
+- `missed_release_at` 保存最近一次错过的放号时刻；`missed_releases` 为本次恢复中跨过的全部错过窗口摘要（`[{post, release_at}]`，修 TD2-18）；`late_recovered` 是本次运行布尔累计。
+- `route`/`route_verified` 与 `state.route_state` 同步展示（修 TD2-08）。
+
+### 4.3 `state/release_state.json`（窗口级放号调度持久状态，修 TD2-04/TD2-12）
+
+独立于 `state.json`，原子写（临时文件 + `fsync` + `os.replace` + 目录 `fsync`，0600）。保存最近窗口及必要历史（至少保留最近 24 小时且最多 40 个窗口键，启动时清理过期项）：
+
+```json
+{
+  "version": 1,
+  "windows": {
+    "上海|2027-01-04T15:00:00+08:00": {
+      "post": "上海",
+      "release_at": "2027-01-04T15:00:00+08:00",
+      "ready_checked": false,
+      "warmup_attempted": false,
+      "warmup_result": null,
+      "release_attempted": false,
+      "release_ok": false,
+      "release_failed": false,
+      "late_recovered_used": false,
+      "late_recovered_ok": false,
+      "late_recovered_failed": false,
+      "missed_reported": false,
+      "updated_at": "2027-01-04T14:59:58+08:00"
+    }
+  },
+  "last_switch_at": null,
+  "last_switch_wall": null
+}
+```
+
+- 键 = `f"{post}|{release_at_iso}"`；`release_at` 统一带 `+08:00`。
+- **置位顺序（安全边界，与写意图同级）**：发起 `warmup_refresh`/`release_refresh`/`late_recovered` 对应的导航前，必须先原子写并 fsync 相应 `warmup_attempted=true` / `release_attempted=true` / `late_recovered_used=true`；导航成功返回终态后再 fsync `warmup_result="ok"` / `release_ok=true` / `late_recovered_ok=true`；失败/超时/分类错误 fsync `warmup_result="failed"` / `release_failed=true` / `late_recovered_failed=true`，且若该窗口此前尚无成功记录则 `release_ok=false`（若 `release_ok` 已为 true，仅额外记 `late_recovered_failed=true` 并强制暂停）；记录 missed 前先 fsync `missed_reported=true`；`last_switch_at` 在每次 `select_post` 发起前写入（跨重启约束两次切换间隔，见 §10.2）。任何持久化写入失败都不得继续发起导航或判定成功。
+- 启动读取：文件不存在 → 空状态；JSON 非法/版本不符/字段类型不符 → 自检失败 `release_state_corrupt`（不打开浏览器，退出 1，避免丢失"已尝试"信息）。该文件与 `state.json` 同受 `pending_intent` 恢复优先级约束，**持久化窗口状态优先于内存/上次 status 推导**。
+
+---
+
+## 5. 配置、凭据与探针门槛
+
+### 5.1 `config.json`（600）
+
+```json
+{
+  "account": {
+    "username": "登录名",
+    "security_answers": {"官网问题原文": "答案"}
+  },
+  "proxy": {
+    "pass_mode": "base",
+    "session": "per_run",
+    "fixed_session": null,
+    "country": "us",
+    "lifetime_minutes": 180,
+    "max_session_minutes": 150,
+    "expected_ip": null
+  },
+  "profile_mode": null,
+  "posts": ["上海"],
+  "date_range": {"start": null, "end": null},
+  "blacklist": [],
+  "members": [{"surname_en": "LI", "given_name_en": "TEST"}],
+  "time_prefs": {"parts": [], "ranges": []},
+  "release_overrides": {},
+  "reschedule": {
+    "enabled": false,
+    "current_appointment": null,
+    "min_advance_days": null,
+    "reschedules_remaining": null
+  },
+  "pacing": {
+    "ready_lead_minutes": 15,
+    "warmup_minutes": 5,
+    "release_window_seconds": 30,
+    "poll_interval_seconds": 300,
+    "poll_jitter_seconds": 30,
+    "only_in_release_window": false,
+    "night_rest": {"enabled": true, "start": "23:00", "end": "07:00"},
+    "jitter": true,
+    "manual_start": false
+  },
+  "runtime": {
+    "evidence_retention_days": 30,
+    "alert_repeat_seconds": 30,
+    "alert_max_repeats": 20,
+    "window_on_exit": "close"
+  }
+}
+```
+
+- `reschedule.current_appointment` 结构：`{"post","date","time_slot","reference","members":[{"surname_en","given_name_en"}]}`；`members` 可省略，省略时取全局 `members` 并在写入状态时固化。
+
+### 5.2 `secrets.env`（600，KEY=VALUE，沿用 meiqian `load_env` 风格）
+
+| Key | 说明 |
+| --- | --- |
+| `USVISA_PASSWORD` | 预约站登录密码 |
+| `PROXY_SERVER` | 默认 `geo.iproyal.com:12321`（缺省即用默认值） |
+| `PROXY_USER` / `IPROYAL_USER` | `pass_mode=base` 取 `PROXY_USER` 或 `IPROYAL_USER`；`assembled` 必须 `PROXY_USER` |
+| `IPROYAL_PASS` | `pass_mode=base` 的基础密码 |
+| `PROXY_PASS_MODE` | 可被 config `proxy.pass_mode` 覆盖；缺省 `base` |
+| `PROXY_PASS` | `pass_mode=assembled` 的已拼接密码 |
+| `PROXY_VIA_SOCKS` | 可选 `host:port` |
+| `PROXY_EXPECTED_IP` | 可选；config `proxy.expected_ip` 优先 |
+
+校验与实现（`proxy.py`）：
+- `server` 必须是 HTTP 代理 `host:port`；`PROXY_VIA_SOCKS` 格式校验；动态网关判定沿用 meiqian `read_proxy_config`（`kdlfps.com` 或 user 含 `-period-N`）；`expected_ip` 在动态网关上拒绝。
+- `pass_mode=base`：必须存在基础密码；`session=per_run` 生成 `sid = "v3" + secrets.token_hex(5)`（小写字母数字），`session=fixed` 时 `fixed_session` 必填且匹配 `^[A-Za-z0-9_-]{1,64}$`。
+- 拼接在内存中完成（不落盘、不写日志、不进异常信息）：
+  `assembled = f"{base}_session-{sid}_country-{country}_lifetime-{lifetime_minutes}m"`（与 `check_iproyal.py:48-50` 一致）；`country` 两位小写字母，默认 `us`。
+- `lifetime_minutes` 整数 `6..180`（**设计决策**：IPRoyal 支持 1m~180m，但本工具硬上限 = `lifetime - 5m` 且 `max_session_minutes ≥ 1`，故配置校验要求 `lifetime ≥ 6`，否则提示"lifetime_minutes 至少 6 分钟"）；`max_session_minutes` 整数，**缺省推导为 `lifetime_minutes - 30`**，合法范围 `1..lifetime_minutes-5`（若推导值 <1 则校验拒绝，提示显式指定）。
+- **秘密类型**（`ProxyConfig`/`Secrets`/`Credentials`）全部 `@dataclass(repr=False)` 或自定义 `__repr__`，不暴露密码/答案/拼接密码；日志/异常/状态只用白名单字段。
+- 会话起点：Relay 启动并**第一次成功出口采样**时刻记 `session_start_mono`；随后 `relay.set_lease(session_start_mono + lifetime_minutes*60)`。
+
+### 5.3 探针归档门槛（`probes.py`）
+
+用户人工执行探针后归档 `probes/P-<n>.json`（0600）：
+
+```json
+{
+  "probe": "P-2",
+  "completed_at": "2026-12-30T10:00:00+08:00",
+  "account_fingerprint": "sha256:<16 hex>",
+  "result": "verified | failed",
+  "observations": { "...探针特定内容..." },
+  "evidence": ["runs/.../screenshot.png"]
+}
+```
+
+- `account_fingerprint = "sha256:" + sha256(username.strip().casefold().encode()).hexdigest()[:16]`。
+- `load_probe(n)`：文件不存在 / JSON 非法 / `probe != "P-{n}"` / `completed_at` 无时区或无法解析 / 指纹不匹配 → 未通过；`result != "verified"` → 未通过。
+- 门槛（**不接受任何配置布尔绕过**）：
+  - **P-1**：`profile_mode` 缺省时取 `P-1.observations.recommended_profile_mode`，须为 `persistent|fresh`；两者都无 → 自检失败"P-1 未完成，请显式配置 profile_mode"。
+  - **P-2**：`reschedule.enabled=true` 必须 `P-2` 通过（`result=="verified"`）；且启动校验要求 `observations.adapter` 含必填键：`entry`（进入改签入口的 selector/文案）、`confirmation_detection`（确认页判定线索）、`old_reference_check`（旧确认号检查方式）、`supports_post_switch`（布尔）。缺任一键 → 自检失败"P-2 归档缺少适配器观察字段，禁止启用改签"。
+  - **P-3**：`posts` 长度 2 必须 `P-3` 通过（`result=="verified"`）**且** `observations.modifies_application is False`、`observations.group_preserved is True`、`observations.recoverable is True`；字段缺失/类型不符/`modifies_application` 非 False → 自检失败"P-3 未证明改选领馆不修改申请资料，必须放弃双领馆或补做探针"。
+  - **P-4**（登录门槛与登录后页面模板复测）：用于校准 `login_gate_hints`（OTP/验证码识别线索），非启动硬门槛；缺失时日志提示"P-4 未完成，登录门槛按内置特征识别"。P-4 `observations` 还可包含（**修 TD2-03/TD2-08**，未提供时按安全默认处理）：
+    - `portal_templates.no_appointment_positive`：经人工记录校准的"无有效预约/空状态/新预约入口"正面标记列表（`[{"selector": "...", "text": "..."}]`，text 为可见文本精确/规范化匹配）；
+    - `portal_templates.appointment_markers`：已确认的预约记录/确认入口/详情入口标记列表（用于"存在预约"正面识别）；
+    - `portal_templates.unknown_containers`：如可见 `iframe`、未识别预约组件等应直接判 `indeterminate` 的容器选择器；
+    - `portal_templates.route_calibration`：`{"generic_calendar_route": "interview|waiver|null", "generic_confirmation_route": "interview|waiver|null"}`，仅当真实日历/确认页标题为 generic 且人工已确认实际路径时填写。
+    - **校准门槛**：没有 `portal_templates.no_appointment_positive` 时，`appointment_status` 永不返回 `no_appointment`（返回 `indeterminate(detail="empty_state_uncalibrated")`）；没有 `route_calibration.generic_calendar_route` 时，generic 日历不把 `route` 标为已核实，确认页按 §12.2 判 `unverified_confirmation` 暂停。
+    - **对正常守候的影响**：未校准 `no_appointment_positive` 时，恢复/启动核对中的 `appointment_status` 只返回 `indeterminate`，按 §12.5/§14.2 暂停 `existing_status_unclear`（安全侧：绝不把未识别页面当作无预约而重复提交）；未校准 `generic_calendar_route` 时 generic 路线按 `route_unverified` 暂停。因此完成 P-4 模板/路线校准（`result="verified"`）是正常守候的必要前置，由用户人工执行并归档。
+
+### 5.4 配置校验清单（`config.py:validate`，任一项失败 → 不打开浏览器，退出码 1）
+
+1. `config.json`/`secrets.env` 权限 600；JSON/env 可解析；必填项类型/格式。
+2. `account.username` 非空；`account.security_answers` 为非空字典（键值均非空字符串）；`USVISA_PASSWORD` 非空。
+3. `proxy`：`pass_mode ∈ {base, assembled}`；`session ∈ {per_run, fixed}`，`fixed` 时 `fixed_session` 匹配 `^[A-Za-z0-9_-]{1,64}$`；`country` 两位字母；`lifetime_minutes` 整数 6..180；`max_session_minutes` 留空按 `lifetime-30` 推导，且最终 `1 <= max_session_minutes <= lifetime-5`；`base` 时 `IPROYAL_PASS` 非空，`assembled` 时 `PROXY_PASS` 与 `PROXY_USER` 非空；代理地址/动态网关/`expected_ip` 合法。
+4. `profile_mode` 为 `persistent|fresh` 或 null（按 P-1 解析，§5.3）。
+5. `posts` 为 1~2 个且均在 `上海/北京/广州/沈阳/武汉`；2 个 → P-3 门槛（含 observations 字段）。
+6. `members` 至少 1 人，`surname_en`/`given_name_en` 非空；生成 `names = [f"{surname} {given}".upper()...]`（同 `rules.py:30`，去首尾空白、内部空白折叠为单空格）。
+7. `date_range.start/end` 为空或合法 `YYYY-MM-DD` 且 start ≤ end；`blacklist` 日期合法；`time_prefs.parts ⊆ {morning, afternoon}`；`ranges` 为 `HH:MM-HH:MM` 且 lo ≤ hi。
+8. `release_overrides` 每个城市用 `windows()` 正则解析（`re.fullmatch` 失败即报错）；城市必须为五城之一。
+9. `pacing`：`ready_lead_minutes > warmup_minutes > 0`；`release_window_seconds ≥ 1`；`poll_interval_seconds ≥ 30`；**且 `poll_interval_seconds <= (ready_lead_minutes - warmup_minutes) * 60`**（修 TD2-17：保证 T-15 到 T-5 至少有一个完整刷新间隔，任何 T-15 前的切换到 T-15/T-5 切换/预热至少间隔一个完整轮询间隔）；`poll_jitter_seconds ≥ 0`；`night_rest.start/end` 匹配 `^([01]\d|2[0-3]):[0-5]\d$` 且 `start != end`。
+10. **夜间校验（修 TD2-16，端点语义明确）**：夜间区间为跨午夜半开区间 `N = [23:00, 24:00) ∪ [00:00, 07:00)`（`enabled=false` 时跳过）；候选区间为闭区间 `C = [r.at - warmup_minutes, r.at]`（仅预热开始至放号时刻；放号后窗口允许顺延出夜间）；`C ∩ N ≠ ∅` → 拒绝（提示关闭夜间休息或调整放号时间/覆盖）。边界示例：`r.at=07:05, warmup=5m` → `C=[07:00,07:05]` 与 `N` 无交集 → 通过；`r.at=07:00, warmup=5m` → `[06:55,07:00]` 含夜间点 → 拒绝；`r.at=06:55, warmup=5m` → 拒绝；`r.at=23:00, warmup=5m` → `[22:55,23:00]` 含 22:55~22:59:59 → 拒绝；`r.at=22:30, warmup=5m` → 拒绝；`r.at=22:55, warmup=5m` → `[22:50,22:55]` 通过（窗口 22:55:30 仍允许）。对配置的每个城市（`release_overrides` 非空用覆盖值，否则内置）未来 8 天所有候选检查。
+11. **改签**：`enabled=true` → P-2 归档通过且 `observations.adapter` 必填键齐全；`current_appointment` 必填 `post`（五城之一）/`date`/`time_slot`/`reference`/`members`（省略取全局 `members`，提供则须与全局 `members` 一致）；`min_advance_days` 非负整数；`reschedules_remaining ≥ 1`（=0 拒绝"剩余改签次数为 0"）；若同时配置 2 个 `posts`，还要求 `P-2.observations.adapter.supports_post_switch is True`，否则拒绝"P-2 探针显示改签流程不支持跨领馆切换"。
+12. `posts` 2 个 + `reschedule.enabled=true`：允许，受第 11 条探针字段约束（不设无依据的固定禁令）。
+13. `runtime` 数值合法（`alert_repeat_seconds ≥ 5`、`alert_max_repeats ≥ 1`、`evidence_retention_days ≥ 0`、`window_on_exit ∈ {close, keep}`）。
+
+---
+
+## 6. 启动自检与资源编排（`cli.py` + `main_loop.py:SELF_CHECK`）
+
+### 6.1 启动自检顺序
+
+顺序严格按需求 §6.2，**任何一步失败都不打开浏览器**；失败通知级别 `strong`，夜间静默规则见 §10.5；退出码 1：
+
+1. 解析 CLI/配置/凭据 + 全部校验（§5.4）。
+2. 若 `state.phase == "done"`：先于任何资源启动提示"已确认预约，无需再次运行"并退出 0（需求 §11.3）。
+3. 单实例：`single_writer(state/, "run.lock")` 非阻塞 flock；冲突 → 失败提示。
+4. Chrome 可用性：定位 `/Applications/Google Chrome.app/Contents/MacOS/Google Chrome`（或 `which`）存在可执行。
+5. 清理残留自有 Chrome（`locks.py`，移植 `browser_session.close_previous_chrome`）：只匹配命令行同时含 `--usvisa-v3` 标记与 `--user-data-dir=<workdir>/profiles/...` 或 `<workdir>/runs/.../profile` 的 Chrome 主进程（排除 `--type=` 子进程）；通过调试端口 quit，失败 terminate；不触碰其他 Chrome。**设计决策**：启动一律关闭残留自有 Chrome，不附着复用（旧 Relay 端口/旧粘性会话已失效，附着不满足"固定出口"；登录态由 persistent profile 磁盘承载）。
+6. profile 锁：`profile/SingletonLock`（symlink `hostname-pid`）存在且目标 pid 存活且命令行含本 profile → 失败"profile 已被占用"；pid 已死 → 删除陈旧 symlink。`fresh` 模式先清理遗留 `runs/*/profile`。
+7. 启动防休眠 `caffeinate -dimsu -w <os.getpid()>`（`power.py`）：
+   - 0.3 秒后 `proc.poll() is None` 且 `psutil.pid_exists`；并执行 `pmset -g assertions` 尝试解析属于该 caffeinate pid 的 `PreventUserIdleSystemSleep`/`PreventUserIdleDisplaySleep` 断言（可解析且缺失 → 失败；命令不可用/格式不符 → 降级为进程存活并记录 `caffeinate_assertion=degraded`）；否则自检失败。
+   - 运行中每 60 秒复检（`power.check_assertion`）：caffeinate 进程退出或断言消失 → `PAUSED(EXIT_ONLY, reason="caffeinate_lost", critical)`。
+   - 主进程退出 `finally` 中 terminate 子进程；`-w` 保证主进程崩溃时子进程自行退出。
+8. 启动 Relay（`relay.py`）：`Relay(host, port, user, password, via_socks)`，`start(port=0)` 绑定 `127.0.0.1:0`；**V3 改造（修 TD2-05/TD2-15）**：`start()` 总是启动租约看守线程（租约初值为 None，线程在 `Condition(self._lock)` 锁内等待 `set_lease`），`_lock`/`_cond`/`_track`/`set_lease` 统一同一把 `RLock`；**V3 不移植也不提供 `set_upstream` 方法**（单次运行固定出口，静态检查断言 V3 源码不含该标识符）。
+9. 代理出口自检（`egress.startup_check`）：
+   - 经 Relay 采样 `https://www.cloudflare.com/cdn-cgi/trace` 两次，间隔 ≥1.0 秒（monotonic）；每次 `probe_egress` 使用 `timeout=(5,10)`、`allow_redirects=False`、`trust_env=False`，且 wall 耗时 ≤10 秒；
+   - 第一次成功采样时刻记 `session_start_mono` → `relay.set_lease(session_start_mono + lifetime_minutes*60)`；`session_start_wall` 之后由时钟锚点换算；
+   - 任意一次失败/超时 → `relay.stop()`，自检失败退出；
+   - 两次 IP 不一致 → 失败；`expected_ip` 存在且不等于采样 IP → 失败；
+   - 否则 `initial_egress_ip = first`、`expected_egress_ip = expected_ip or first`，记录 `egress_country`（与配置 `country` 不一致只警告记录，不阻断）；
+   - 两次采样保留响应 `Date` 头供第 10 步使用。
+10. 时钟偏移估算与锚定（`clock.py`，见 §6.2）：
+    - 用第 9 步两次采样的 HTTP `Date` 头计算 `server_epoch` / `uncertainty`，选 `uncertainty` 较小的一次锚定；`|offset vs local time.time()| > 2.0s` → 提示并记录 `clock_offset_ms/clock_uncertainty_ms`（不阻断）；
+    - 两次响应均无可用 `Date` → 兜底 `/usr/sbin/sntp -t 2 time.apple.com` 解析偏移（仅校时用途）；仍失败 → 自检失败"无法完成时钟偏移估算"，退出；
+    - 启动阶段**不发起任何 SignIn/官网请求**（需求 §5.2）。
+11. 读取持久调度与恢复上下文（修 TD2-04/TD2-09）：读取 `state/release_state.json`（非法即自检失败 `release_state_corrupt`）、`state.route_state`；在覆盖当前运行目录前读取上次 `runs/<last_run_id>/status.json`，计算 `resume_event`（上次 `state.phase=="paused"` 或上次状态为 `PAUSED/MANUAL_WAIT`/`manual_since!=null`）；无暂停历史的普通启动/崩溃重启 `resume_event=False`。
+12. 初始化 `EgressMonitor` 周期采样线程（60s，基于第 9 步状态启动），清理过期 `runs/*`，进入 `FIRST_SCREEN`。
+
+### 6.2 时钟实现（`clock.py`）
+
+```python
+@dataclass(frozen=True)
+class ClockAnchor:
+    mono: float          # time.monotonic()
+    server: float        # UTC epoch 秒（服务器时间估计）
+    uncertainty: float   # 秒（半 RTT + Date 秒级截断 0.5s）
+
+class Clock:
+    def snapshot(self) -> ClockAnchor  # 锁内读取不可变元组
+    def now(self) -> datetime          # server + (monotonic() - mono)，Asia/Shanghai
+    def now_lower(self) -> datetime    # now - uncertainty（服务端可靠下界：不会早于真实服务器时间）
+    def now_upper(self) -> datetime    # now + uncertainty
+    def apply_egress_sample(self, sample) -> None  # 锁内校验后原子替换 anchor
+```
+
+- **样本计算**：`rtt = received_mono - started_mono`；`server_epoch = Date_epoch + 0.5 + rtt/2`；`uncertainty = 0.5 + rtt/2`。`sntp` 偏移折算 `uncertainty = 0.75s`。
+- **重锚定门槛**（修 TD1-08）：只接受 `uncertainty <= 1.5s` 的 HTTPS 样本，且满足以下之一才替换锚点：`sample.uncertainty <= current.uncertainty + 0.2`（不劣于现有精度）或 `mono - anchor.mono >= 900s`（满足每 15 分钟复测，新样本仍 ≤1.5s）。慢 RTT 样本（如 rtt 6s → uncertainty 3.5s）直接丢弃、不改变 `now()`。每次接受锚点都计算 `offset = server_epoch - time.time()`；`|offset| > 2s` 记日志警告；每 15 分钟日志复测一次 offset。
+- **线程安全**：`apply_egress_sample` 与 `snapshot/now*` 均在同一把锁内读取/替换不可变 `ClockAnchor`；主循环每 tick 只取一次 `snap = clock.snapshot()` 并用其计算 `now_lb/now_ub`。
+- **保守边界**（修 TD1-08 提前抢跑）：
+  - 触发类（就位检查、预热刷新、放号刷新、窗口内本地读页开始）必须 `now_lb >= 目标时刻` 才动作（最多晚 `uncertainty ≤1.5s`，绝不提前）；
+  - 读页/窗口停止类（快速读页期结束、missed 判定、夜间结束）用 `now_lb >= 边界`（不提前截断窗口）；
+  - 静音/进入类（进入夜间静音）用 `now_ub >= 夜间开始`（可提前 ≤1.5s 静音）；
+  - `valid_time` 用 `now_lb` 判断"时段已过去"（只剔除肯定已过去的时段）。
+- 若连续 15 分钟没有任何被接受的带 `Date` 样本（且无 sntp 更新），主循环记录 `clock_uncertain` 警告（继续沿用当前锚点 + monotonic，不失败）。
+- 调度不直接读 `time.time()` 做判断；不修改系统时钟。
+
+### 6.3 睡眠/唤醒检测
+
+- 主循环每 tick 记录 `last_wall = time.time()` 与 `last_mono = time.monotonic()`；若 `(wall_delta - mono_delta) > 5.0s`（macOS `monotonic()` 睡眠期间通常不前进/前进不同步）→ 判定系统睡眠/唤醒：
+  - 立即置 `sleep_detected`、强制出口 stale 并 `relay.stop()`；
+  - `PAUSED(EXIT_ONLY, reason="system_sleep", level="critical")`，通知"检测到系统睡眠/唤醒，代理会话可能已失效，请重启并先核对官网现状"；不再执行任何页面操作。
+- 该检测在 `global_guards()` 中执行，含暂停/夜间/人工等待期间。
+- `caffeinate` 的 60 秒断言复检同样在 `global_guards()` 调度（§6 步骤 7）。
+
+---
+
+## 7. 代理 Relay 与出口监控
+
+### 7.1 Relay（移植 `V2/verify_browser_wall/relay.py` 并改造租约，修 TD1-04/TD2-05/TD2-15）
+
+- 保留：`Relay(host, port, user, password, via_socks=None)`、`start(port=0)`、`stop()`、转发/认证/连接跟踪、`lease_until` 语义；**V3 源码删除 `set_upstream`（不移植、不提供热切换）**，静态检查断言 `usvisa_v3/**` 中不存在 `set_upstream` 标识符（定义与调用均不允许）。
+- **租约改造**：统一一把 `threading.RLock`，`Condition` 基于该锁；`_expire` 必须在持锁状态下 `wait`，`stop()` 在锁外执行且幂等：
+  ```python
+  # V3 relay.py
+  class Relay:
+      def __init__(self, ...):
+          self._lock = threading.RLock()
+          self._cond = threading.Condition(self._lock)
+          self._lease_mono = None
+          self._lease_expired = False
+          self._closed = threading.Event()
+          self._listener = None
+          self._connections = set()
+
+      def start(self, port=0):
+          with self._lock:
+              self._bind(port)
+          threading.Thread(target=self._expire, daemon=True).start()   # 总是启动
+          threading.Thread(target=self._accept_loop, daemon=True).start()
+
+      def set_lease(self, deadline_mono: float):
+          with self._cond:
+              self._lease_mono = deadline_mono
+              self._cond.notify_all()
+
+      def _expire(self):
+          while True:
+              with self._cond:
+                  if self._closed.is_set():
+                      return
+                  deadline = self._lease_mono
+                  if deadline is None:
+                      self._cond.wait(0.5)
+                      continue
+                  remaining = deadline - monotonic()
+                  if remaining > 0:
+                      self._cond.wait(min(30.0, remaining))
+                      continue
+                  self._lease_expired = True
+              self.stop()          # 锁外 stop，避免死锁/重入
+              return
+
+      def _track(self, connection):
+          with self._lock:
+              if (self._closed.is_set() or self._lease_expired or
+                      (self._lease_mono is not None and monotonic() >= self._lease_mono)):
+                  raise OSError("本地代理已停止")
+              self._connections.add(connection)
+
+      def stop(self):
+          with self._cond:
+              if self._closed.is_set():
+                  return
+              self._closed.set()
+              listener, conns = self._listener, list(self._connections)
+              self._listener = None
+              self._connections.clear()
+              self._cond.notify_all()
+          # 锁外关闭 listener/conns
+          ...
+
+      def alive(self) -> bool:
+          with self._lock:
+              return self._listener is not None and not self._closed.is_set() and not self._lease_expired
+  ```
+- 租约使用 `time.monotonic()`（进程内），与预算/硬上限一致；租约到期内部 `stop()` 并置 `lease_expired`（`alive()` 立即为 False），`EgressMonitor`/主循环将其作为出口熔断处理。
+- `relay.stop()` 是唯一切断出口手段；Chrome 只配置 `--proxy-server=http://127.0.0.1:<port>`，无直连回退；`requests` 诊断只走该本地端口（`trust_env=False`）。
+
+### 7.2 出口采样函数（`egress.py`）
+
+```python
+@dataclass(frozen=True)
+class EgressSample:
+    ok: bool; ip: str|None; country: str|None; date_header: float|None
+    started_mono: float; received_mono: float; elapsed_s: float; error: str|None
+
+def probe_egress(port: int) -> EgressSample
+```
+
+- 独立 `requests.Session`（`trust_env=False`），`GET https://www.cloudflare.com/cdn-cgi/trace`，`proxies={"https": f"http://127.0.0.1:{port}"}`，`timeout=(5,10)`，`allow_redirects=False`；解析 `ip=`/`loc=`（同 `browser_session.lookup_egress`）；`Date` 用 `email.utils.parsedate_to_datetime` 解析（失败为 None）；`elapsed_s > 10.0` 视为失败。
+
+### 7.3 EgressMonitor 线程与不可变快照（修 TD1-22）
+
+```python
+@dataclass(frozen=True)
+class EgressSnapshot:
+    ip: str|None; country: str|None; expected_ip: str
+    checked_mono: float|None; valid_until_mono: float|None
+    state: str            # verified | stale | mismatch | unavailable
+    breaker: str|None     # None | mismatch | stale | lease_expired | relay_stopped
+    error: str|None
+
+class EgressMonitor(threading.Thread):
+    def __init__(self, relay, clock, expected_ip, initial_ip, lock): ...
+    def snapshot(self) -> EgressSnapshot: ...   # 锁内拷贝
+    def egress_fresh(self, now_mono) -> bool: ...
+
+```
+
+- 常量沿用 `egress_health.py:10-11`：`PROBE_INTERVAL=60`、`PROBE_MAX_AGE=85`（=60+25 秒宽限）。
+- 启动自检通过后启动；循环每 60 秒（monotonic）采样一次 `probe_egress(relay.port)`：
+  - 成功：`valid_until_mono = received_mono + 85`；若 `ip != expected_egress_ip` → 锁内写 `breaker="mismatch"` 并调用 `relay.stop()`；否则 `state="verified"`；`clock.apply_egress_sample(sample)`；日志/status 写 IP、国家、时间；不打印 payload。
+  - 失败：不延长 `valid_until_mono`，记录 error；若 `monotonic() > valid_until_mono` → `state="stale"`、`breaker="stale"`、`relay.stop()`。
+- 看守循环（≤0.5s 粒度）：若 `relay.alive()` 为 False（租约到期/外部停止）且不是主循环主动 stop → `breaker="lease_expired|relay_stopped"`、`state="unavailable"`；若 `monotonic() > valid_until_mono` → stale 并按上处理。**即使主循环正在夜间/暂停/人工等待，也立即 `relay.stop()`。**
+- 主循环 `global_guards()` 每 tick 读取 `snapshot = monitor.snapshot()`；`PageGuard.require_safe()` 在任何网络/页面动作（`page.get`、`run_js`、截图等）前检查：`relay.alive() and snapshot.breaker is None and snapshot.valid_until_mono is not None and monotonic() <= snapshot.valid_until_mono`；不满足抛 `BreakerError`（主循环进入 PAUSED）。人工门仅允许的本地 `bring_to_front()` 与本地日志不受此限。
+- 新鲜度口径：只有最近一次成功且 IP 一致的采样时间 + 85 秒内才允许页面操作；启动两次采样任一失败按 §6 退出，不做自动重试。
+
+---
+
+## 8. 可见 Chrome、页面封装、首屏分类与访问守卫
+
+### 8.1 启动（`browser.py`，改造自 `browser_session.open_chrome` + `portal_browser.owned_browser`）
+
+```python
+ALLOWED_NAV_HOSTS = {"www.usvisascheduling.com", "usvisascheduling.com", "atlasauth.b2clogin.com"}
+SIGNIN_URL = "https://www.usvisascheduling.com/zh-CN/SignIn"
+PORTAL_HOME = "https://www.usvisascheduling.com/zh-CN/"
+CALENDAR_URL = "https://www.usvisascheduling.com/zh-CN/schedule/"
+OWNER_FLAG = "--usvisa-v3"
+```
+
+- `ChromiumOptions(read_file=False)`：
+  - `set_local_port(<随机空闲端口>)`、`set_user_data_path(profile)`、`set_proxy(f"http://127.0.0.1:{relay.port}")`（**关键接线**：meiqian booking 主链当前未传代理，V3 必须显式注入）；
+  - 参数：`--usvisa-v3`、`--window-size=1440,900`、`--lang=zh-CN`、`--no-first-run`、`--no-default-browser-check`、`--disable-background-networking`、`--disable-component-update`、`--disable-sync`、`--disable-breakpad`、`--disable-blink-features=AutomationControlled`、`--disable-quic`；
+  - 不传 headless；`set_load_mode("none")`；`set_timeouts(page_load=20, script=5)`；禁用密码保存。
+- `profile_mode=persistent` → `<workdir>/profiles/persistent`（0700，保留登录态）；`fresh` → `runs/<ts>/profile`（0700，退出后删除，崩溃遗留下次清理）。
+- 记录 `chrome_pid`；退出按 `runtime.window_on_exit`：`close`（默认，`page.quit(timeout=3)`）/`keep`（保留，下次启动按 §6.5 清理）。
+
+### 8.2 Page 封装与 JS 调用契约（修 TD1-02/TD1-05/TD2-01/TD2-06）
+
+```python
+@dataclass(frozen=True)
+class NavResult:
+    kind: str                 # ready | ready_other | challenge | calendar | empty | confirmation | ...
+    page_kind: str | None
+    sample: dict | None
+    detail: str = ""
+    new_document: bool = True
+    doc_time_origin: float | None = None
+
+class Page:
+    def run_js_raw(self, script: str, *args, timeout: float = 5.0) -> Any | None
+    def login_action(self, action: str, data: dict|None = None) -> dict|None
+        # page.run_js(LOGIN_JS, action, data or {}, timeout=5)   —— login.js 固定 2 参
+    def inspect_calendar(self, action: str, rule: Rule, pick: dict|None = None) -> dict|None
+        # page.run_js(CALENDAR_JS, action, rule.calendar_payload(), pick or {}, timeout=5)
+        # calendar.js 固定 3 参：const [action, rule, pick] = arguments;
+    def real_click(self, selector: str, timeout: float = 5.0) -> bool   # CDP 真实鼠标事件
+    def get(self, url: str, expect: str, rule: Rule|None = None, deadline: float = 20.0) -> NavResult
+    def wait_after_action(self, action: str, rule: Rule, pick: dict|None = None,
+                          reloading: bool = False, deadline: float = 20.0) -> NavResult
+    def screenshot(self, full: bool = False) -> bytes
+    def page_text(self) -> str
+    def url(self) -> str; def title(self) -> str
+    def bring_to_front(self) -> None      # CDP Page.bringToFront
+```
+
+- **原生多参**：DrissionPage `page.run_js(script, *args, timeout=...)` 逐参传递，禁止字符串拼接 JS（避免注入/转义问题）；异常统一转换为 `PageActionError(action, type_name)`，不携带参数/原异常文本。
+- **白名单守卫**：工具主动导航只允许 `ALLOWED_NAV_HOSTS`（及诊断请求经 Relay 访问 `www.cloudflare.com/cdn-cgi/trace`）。每次观测取当前顶层 URL：若 `scheme != https` 或 host 不在 `ALLOWED_NAV_HOSTS`（`chrome-error://` 除外，由分类器判 `network_error`）→ 暂停"页面离开白名单域名"（EXIT_ONLY）。工具绝不导航到 CEAC/DS-160 等其他站点。
+- **真实点击**：`real_click(selector, timeout=5)` 通过 CDP `Input.dispatchMouseEvent`（`mouseMoved`/`mousePressed`/`mouseReleased` 于元素中心）执行，单次预算 ≤5 秒；仅供登录条款勾选/提交与已校准 selector 的确认入口使用。不得用 JS `el.click()` 冒充 Power Pages 要求的真实鼠标事件。
+- **新文档身份校验（修 TD2-01）**：`set_load_mode("none")` 下原生 `page.get` 异步返回，旧 DOM 仍然完整；V3 用文档内标记 + `performance.timeOrigin` 判定"主帧确实提交了新文档"：
+  - `_mark_document()`：在当前文档执行 `window.__usvisaV3DocNonce = <uuid>; return {nonce: window.__usvisaV3DocNonce, time_origin: performance.timeOrigin, url: location.href}`，得到旧文档身份（若当前页不可脚本执行，则 `nonce/time_origin=None` 并记录 `page.url`）。
+  - `_doc_identity()` 返回同结构；**新文档已提交**判据：旧 `nonce` 非空时，当前 `nonce != old.nonce`（新文档无该标记）或 `abs(time_origin - old.time_origin) > 0.5ms`；若当前 JS 不可用（`None`/ContextLost），仅当 `page.url` 变为非空且不同于旧 `url`（如 `chrome-error://` 或新 URL）时视为已提交；否则视为导航尚未完成/仍是旧文档，继续等待。**同 URL 重载必须靠 `nonce`/`timeOrigin` 变化识别，不依赖 URL 变化**。
+- **`Page.get` 语义**：
+  1. `PageGuard.require_safe()`；`assert_nav_allowed(url)`；
+  2. `old = _mark_document()`；调用 `raw_page.get(url, retry=0, timeout=min(20, remaining))` 发起导航，记录 `t0 = monotonic()`；
+  3. 等待循环（每 0.25s，直到 `monotonic() - t0 >= deadline`）：
+     - **先判新文档已提交**；未提交时直接继续等待，**不调用 `gates.observe_page`/`inspect_calendar`/筛选/选择/提交**（旧 DOM 一律不可信）；
+     - 已提交后 `gates.observe_page(page)`（读取前后各取一次 `_doc_identity()`，若文档身份又变化则继续等待）：
+       - `network_error` / `blocked` / `site_error` → 抛 `PageNetworkError(kind, detail)`；
+       - `challenge` → 返回 `NavResult(kind="challenge", new_document=True, ...)`（调用方转人工门）；
+       - `ready`：
+         - `expect == "signin"`：仅当 `page_kind ∈ {"sign_in","signed_in"}` 返回 `NavResult(kind="ready", page_kind=...)`；若新文档已就绪但 `page_kind` 为 `login_landing/home/schedule/payment_options` 等已知他页，返回 `NavResult(kind="ready_other", page_kind=...)`（由 LOGIN 状态机按 `login.inspect` 判定，**不当作 SignIn 就绪**）；未知/未稳定 → 继续等待；
+         - `expect == "calendar"`：调用 `inspect_calendar("inspect", rule)`：`loading`/`None` → 继续等待；终态 `calendar/empty/confirmation/wrong_group/post_missing/route_unverified/route_mismatch/choose_post/access/unrecognized_calendar/payment_gate` → 返回 `NavResult(kind=..., sample=..., new_document=True, doc_time_origin=cur.time_origin)`（`access` 由调用方再看 `gates` 分类）；
+       - `loading`/`unobserved` → 继续等待；
+  4. 超时仍未到终态 → 抛 `PageNetworkError("timeout")`（若从未观察到新文档，detail 为 `new_document_not_observed`）。
+  - 首屏、登录导航、`open_calendar`、预热刷新、放号刷新、`late_recovered` 全部走 `Page.get`；**刷新命令发出到终态返回前，主循环不执行 `inspect_calendar` 筛选/选择/提交**（不读旧 DOM）。
+- **`wait_after_action` 语义（修 TD2-01）**：
+  - `select_post` 等**会触发整页重载**的动作（`reloading=True`）：动作前先 `_mark_document()`；调用 `inspect_calendar(action, rule, pick)`（脚本只改 select 并派发 change）→ 执行与 `Page.get` 相同的新文档等待（deadline 20 秒）：必须观察到新文档提交，再等 `expect="calendar"` 终态，并核对目标领馆/团体/route；旧日历 + 新 select 值的 DOM 不被接受；超时抛 `PageNetworkError("post_switch_timeout")`，调用方按 §10.2 暂停 `post_switch_failed`，不重试。
+  - `open_days`/`next_month` 等**局部重绘**动作（`reloading=False`）：不要求新文档；调用后每 0.25 秒 `inspect_calendar("inspect", rule)`，直到返回非 `loading` 且连续两次结构摘要一致或目标状态达成（deadline 5 秒），不误等整页导航。
+  - `open_confirmation` 属页面内点击（不额外 `page.get`）：点击前记录文档身份；点击后每 0.5s `inspect_calendar("inspect", rule)`（导航/ContextLost 异常继续重试），**只接受确认页终态**（`confirmation`/`unverified_confirmation`/`route_mismatch`/`route_unverified`/`challenge`/`blocked`）；`calendar`/`empty`/`access`/`loading`/`None` 可能仍是旧文档或导航未完成，一律继续等待至 20s；支持整页重载（文档身份变化）与同文档内容切换（新终态），旧页状态不会被当作确认结果；超时返回 `indeterminate(detail="confirmation_open_timeout")`。
+
+### 8.3 渲染页分类（`gates.py`，移植 `site_check.PAGE_SNAPSHOT` + `classify_page`）
+
+- 复用 `V2/verify_browser_wall/site_check.py` 的 `PAGE_SNAPSHOT`、`classify_page`、状态集合：`network_error / loading / unobserved / blocked / challenge / site_error / ready`（以及 `page_kind`：`sign_in / signed_in / payment_options / ...`）。
+- **V3 修改**：
+  1. 挑战页 detail 文案改为人工语义（如"官网正在进行安全验证，需要人工完成"），删除原"（程序自动处理）"字样；
+  2. 在 `classify_page` 前增加 V3 阻断文案预判（修 TD1-27）：标题/正文命中 `Error 1015|Access denied|访问被拒绝|rate limit|请求过于频繁|too many requests|Error 1020|1020` → `blocked`；
+  3. 返回 `Result(state, detail, awaiting_page, page_kind, nav_count)` 不变。
+- `wait_page(page, predicate, timeout=20)`：每 0.25s 观察（不刷新），供 `Page.get`/`wait_after_action` 使用。
+
+### 8.4 首屏过墙分类（状态 `FIRST_SCREEN`）
+
+1. 用同一 Relay 拉起可见 Chrome → `nav = page.get(SIGNIN_URL, expect="signin", deadline=20)`（内部等待新文档提交并按 §8.2 等待终态，期间不重复刷新）。
+2. 分类结果处理表（与需求 §5.2 四分支对齐；`site_error/unobserved/timeout` 归入失败分支）：
+
+| 结果 | 动作 | 提醒级别 |
+| --- | --- | --- |
+| `ready`（`page_kind ∈ sign_in/signed_in`，且已确认新文档，非旧 DOM） | 进入 `LOGIN`（已登录则走认证后核对） | info |
+| `ready_other`（新文档已就绪但 `page_kind` 为 `login_landing/home/schedule` 等） | 进入 `LOGIN`，由 `login.inspect` 判定（公开首页归 `login_landing` 导航回 SignIn；home/schedule 走认证后核对） | info |
+| `challenge` | 进入 `MANUAL_WAIT(reason=first_screen_challenge)`：置前 + 强提醒，循环观察直到离开 challenge；离开后 `ready` → `LOGIN`；`blocked`/`network_error`/`site_error` → 按下两行 | strong |
+| `blocked` | 关闭窗口、`relay.stop()`、通知"首屏被拒（可能 IP 信誉/会话问题），请换 session 或供应商重试"、退出码 1 | strong |
+| `network_error` / `site_error` / `unobserved` / 超时（含 `new_document_not_observed`） | 关闭窗口、`relay.stop()`、通知"首屏网络错误/站点不可用，未重试，请重试启动"、退出码 1（等价需求失败分支，不重试刷新） | strong |
+
+---
+
+## 9. 登录状态机与人工验证
+
+### 9.1 `login.js`（新写，字段级参考 `b2c.py` 与 `portal.js`，**不含任何自动打码/自动过 CF/自动换 IP**）
+
+单一脚本，`Page.login_action(action, data)` 固定 **2 个 JS 参数** `const [action, data] = arguments;`，`action ∈ {inspect, inspect_terms, fill_credentials, submit_kba}`。**`login.js` 不包含任何长等待/轮询动作**（原 `submit_terms` 已改为 Python 状态机 + `Page.real_click`，见 §9.3，修 TD2-06）。`login.js` 入口来源守卫：仅当 `location.protocol==="https:"` 且 host ∈ `{www.usvisascheduling.com, usvisascheduling.com, atlasauth.b2clogin.com}` 时执行；测试台通过 `data.test_origin === location.origin` 且 `location.hostname==="127.0.0.1"` 显式放行 loopback（生产 payload 永不设置该字段，§19.3，修 TD2-07）。`inspect`/`inspect_terms` 返回（**只返回布尔/分类，不返回任何页面已有输入值或答案**）：
+
+```json
+{"kind": "cf_challenge|blocked|atlas_captcha|email_otp|login_form|kba|terms|password_change|home|login_landing|schedule|loading|unknown",
+ "url": "...", "title": "...",
+ "login_form_ready": true,
+ "prefilled": {"username_nonempty": true, "password_nonempty": true},
+ "captcha": {"present": true, "input_found": true, "img_found": true},
+ "otp": {"present": false, "evidence": ""},
+ "kba": [{"n": "1", "q": "问题原文", "has_value": false}],
+ "terms": {"checkboxes": [{"selector": "#terms-conditions-confirmation", "checked": false},
+                           {"selector": "#confidentiality-agreement", "checked": false}],
+           "checked_count": 0, "submit": "#submit-agreement", "submit_present": true, "submit_enabled": false},
+ "kba_error": false,
+ "error_kind": "", 
+ "blocked": false,
+ "authenticated": false}
+```
+
+`error_kind ∈ {"", "captcha", "credentials", "other"}`（只分类，不回显页面文本中的值；页面错误文案读到后映射分类，原始文本仅存证据文件）。
+
+识别规则（优先级从高到低）：
+1. `blocked`：`gates` 已判 `blocked`，或标题/正文命中 V3 阻断文案（含 Error 1015/1020）→ `blocked`。
+2. `cf_challenge`：标题/正文命中 `CHALLENGE_MESSAGES`，或可见 `iframe[src*="challenges.cloudflare.com"]`、`#challenge-running/#cf-challenge-running/#challenge-stage`。
+3. `password_change`：URL 含 `ChangePassword/ResetPassword` 或可见 `#newPassword`（非本工具流程）。
+4. `atlas_captcha`：可见验证码输入框（移植 `b2c._CAPTCHA_JS` 定位：`input` 的 id/name/placeholder 含 `captcha|验证码`）或验证码图片（`img` 的 id/src/alt/class 含 `captcha` 或 `data:image`）。
+5. `email_otp`：官网/atlas 域出现验证码输入（id/name 匹配 `email_ver_input|otc|otp|verificationcode`）或页面文案含 `输入验证码|verification code|We've sent a code|已发送验证码`，且无可见 `#password`、无 `#kba*_response`；P-4 的 `login_gate_hints.otp` 可追加选择器。
+6. `kba`：可见 `p[id^=kbq]`（同 `_login_kba_present`）。
+7. `terms`：URL 含 `TermsAndConditions` 且可见 `#submit-agreement`。
+8. `login_form`：`#signInName` + `#password` + `#continue` 可见可用且无验证码/OTP/挑战（`form_ready` 口径同 `site_check.PAGE_SNAPSHOT`）。
+9. **`home`（已登录，强判据，修 TD1-09）**：复用 `b2c.authenticated_app_page()` 正信号之一：`a[href*="/applicant_details/application_details"]`，或 `a[href*="/signout"], a[href*="/logout"]`（可见），或 `a.dropdown-toggle[title]` 且其文本非空；**且**不存在可见 `#signInName`/`#password`，且 URL 不是 `/SignIn`、host 不是 `atlasauth.b2clogin.com`。→ `authenticated: true`。
+10. `login_landing`：官网 `/zh-CN/` 公开首页（有"开始申请/继续申请/continue application"等引导）但**无**第 9 条正信号 → **不是已登录**，登录流程导航到 `SIGNIN_URL`。
+11. `schedule`：日历页且有认证正信号（用于已登录后直接落日历）。
+12. `loading`/`unknown`：等待。
+
+动作契约（`data` 内的秘密只用于本次 JS 参数，不记日志）：
+- `fill_credentials(data={username, password})`：
+  - 读取 `#signInName`/`#password` 既有值；若任一非空且与传入值不一致 → 返回 `{kind:"mismatch"}`，**不覆盖**；
+  - 否则填入空字段（已有相同值不动）；随后检测是否出现 captcha/OTP/challenge（延迟渲染）→ 若是返回 `{kind:"manual_needed", reason:"captcha|otp|challenge"}`，**不点击提交**；
+  - 否则点击 `#continue` 一次 → 返回 `{kind:"clicked"}`。
+- `submit_kba(data={answers:[{n, answer}]})`：
+  - 对页面每个可见 `#kba{n}_response`：若已有非空值且 `trim(现有) != trim(期望)` → 返回 `{kind:"mismatch"}`，**不覆盖**；否则填入/保留期望值；
+  - 页面题号/数量与答案表不一致 → `{kind:"changed"}`；
+  - 全部匹配后点击 `#continue` 一次 → `{kind:"clicked"}`。
+- `inspect_terms()`：只读返回与 `inspect` 同结构的 `kind`/`terms`/挑战或验证码状态（单次 ≤5 秒）；**不点击、不等待**。
+- **条款页动作（修 TD2-06，取代原 `submit_terms`）**：`login.js` 不提供长等待/点击提交动作；条款勾选与提交由 Python `login.py` 状态机用 `Page.real_click` 驱动（§9.3）：
+  - 逐项对未勾选的 `#terms-conditions-confirmation`、`#confidentiality-agreement` 调用 `Page.real_click(selector)`（CDP 真实鼠标事件），每项最多 3 次点击+回读 `inspect_terms` 确认 `checked==true`；仍失败 → 暂停 `terms_failed`（不强行 JS 篡改勾选）；
+  - 两项均勾选后，Python 每 0.5 秒 `inspect_terms` 轮询 `terms.submit_enabled`，总时限 **45 秒**（从进入条款页起算，主循环计，不阻塞在 JS）；期间出现 CF 挑战/图形验证码/OTP → 转 `MANUAL_WAIT`；45 秒仍不可用 → 暂停 `terms_failed`；
+  - 可用后记录 `terms_submit_started_mono`，`Page.real_click("#submit-agreement")` 真实点击一次，随后 Python 每 0.5 秒 `inspect` 轮询页面离开条款页，总时限 **60 秒**（从点击提交起算）；离开 → 按新 `kind` 继续；期间出现挑战/验证码/OTP → `MANUAL_WAIT`；60 秒未离开 → 暂停 `terms_failed`（截图/页面文本证据）；
+  - 全过程**无 `ensure_passed`/`NET_HEAL` 分支**，任一单次 `run_js`/点击调用 ≤5 秒。
+
+### 9.2 账号/安全答案匹配（`login.py`）
+
+```python
+def normalize_question(q: str) -> str:
+    return q.strip().rstrip("?？").strip().casefold()
+
+def match_kba_answer(qa_map: dict[str,str], q_text: str) -> str | None:
+    norm_map: dict[str, set[str]] = {}
+    for q, a in qa_map.items():
+        if not a: continue
+        norm_map.setdefault(normalize_question(q), set()).add(a)
+    key = normalize_question(q_text)
+    if key in norm_map:
+        answers = norm_map[key]
+        return next(iter(answers)) if len(answers) == 1 else None      # 规范化后精确相等优先
+    hits = [(nq, a) for nq, answers in norm_map.items() if answers
+            for a in answers if nq and (nq in key or key in nq)]
+    if len(hits) != 1:                                                # 0 或多命中 → 暂停
+        return None
+    return hits[0][1]
+```
+
+- **禁止**单答案兜底：即使答案表所有值相同，也只走规范化精确/唯一包含匹配；未命中返回 `None`。
+- 已有值冲突由 `submit_kba` 的 `mismatch` 返回处理（不覆盖），不在 Python 侧接收已有答案值。
+
+### 9.3 登录流程（状态 `LOGIN`，主循环驱动，非阻塞）
+
+入口：处于 SignIn/B2C 域或官网首页。`inspect` 返回 `kind` 分派：
+
+- `blocked` → 熔断暂停（EXIT_ONLY，§14）。
+- `password_change` → 暂停（EXIT_ONLY，非本工具流程）。
+- `home/schedule`（`authenticated:true` 且非 SignIn 域/页面）→ 登录完成，转 `RECOVERY`。
+- `login_landing` → `Page.get(SIGNIN_URL, expect="signin")` 导航一次（白名单页面，等待新文档提交）；返回 `challenge` → 人工门；`ready`（sign_in/signed_in）或 `ready_other` → 继续 `inspect`；失败按 §8.4 失败分支。
+- `cf_challenge` → `MANUAL_WAIT(reason=cf_challenge)`；恢复条件：`inspect.kind` 不再是 `cf_challenge`（变 `login_form/kba/terms/otp/atlas_captcha/home/schedule/login_landing/...`），恢复后**不重放任何点击**，按新 kind 继续。
+- `atlas_captcha` → `MANUAL_WAIT(reason=atlas_captcha)`：**不做任何自动填充/打码/点击**，提示人工在窗口完成验证码并点击登录；恢复条件：kind 离开 `atlas_captcha`（进入 kba/otp/terms/home/schedule/login_form 报错）。
+- `email_otp` → `MANUAL_WAIT(reason=email_otp)`：不点击"发送验证码"、不输入，提示人工在窗口完成整个邮箱验证步骤；恢复条件：kind 离开 `email_otp`。
+- `login_form`：
+  - 调用 `login_action("fill_credentials", {username, password})`：
+    - `{kind:"mismatch"}` → 暂停 `credential_mismatch`（EXIT_ONLY，绝不覆盖）；
+    - `{kind:"manual_needed", reason}` → 转 `MANUAL_WAIT(reason)`（此时未点击提交）；
+    - `{kind:"clicked"}` → 进入 `LOGIN_WAIT`（轮询 `inspect`，0.5s 间隔，总时限 30 秒）。
+- `kba`：
+  - 逐题 `match_kba_answer`；任一题返回 `None` → 暂停 `kba_unmatched`（EXIT_ONLY）；日志只打印题目前 40 字，不打印答案；
+  - 全部匹配 → `login_action("submit_kba", {answers:[{n,answer}...]})`：
+    - `mismatch` → 暂停 `kba_prefilled_conflict`（EXIT_ONLY）；
+    - `changed` → 重新 `inspect` 一次（页面重绘），不循环；
+    - `clicked` → `LOGIN_WAIT`（30 秒）。
+  - `inspect` 出现 `kba_error:true`（Answers did not match / 答案不匹配 / 页面错误提示）→ 暂停 `kba_rejected`（EXIT_ONLY，不移植 b2c 3 轮重试）。
+- `terms`（Python 状态机 `TermsState(phase, entered_mono, submit_started_mono, click_attempts)`，修 TD2-06）：
+  - `check`：`login_action("inspect_terms")` 读取 `terms.checkboxes`；若出现挑战/验证码/OTP → `MANUAL_WAIT`；逐项 `Page.real_click(selector)`（每项最多 3 次，每次后 0.5s `inspect_terms` 回读 `checked`），全部勾选后进入 `wait_submit`；3 次仍失败 → 暂停 `terms_failed`（EXIT_ONLY，截图）；
+  - `wait_submit`：每 tick `inspect_terms`（单次≤5s）；`kind != terms` → 按新 kind 分派；挑战/验证码/OTP → `MANUAL_WAIT`；`terms.submit_enabled == true` → 记 `terms_submit_started_mono=monotonic()`，`Page.real_click("#submit-agreement")` 一次成功后进入 `wait_leave`；`monotonic() > entered_mono + 45s` → 暂停 `terms_failed`（EXIT_ONLY）；点击返回 False → 暂停 `terms_failed`；
+  - `wait_leave`：每 tick `inspect`（单次≤5s）；`kind != terms` → 按新 kind 继续（通常 `home/schedule/kba`）；挑战/验证码/OTP → `MANUAL_WAIT`；`monotonic() > submit_started_mono + 60s` 仍为 `terms` → 暂停 `terms_failed`（EXIT_ONLY）；
+  - 任何单个 JS/点击 ≤5 秒，45/60 秒总时限全部由主循环计算，不阻塞在 JS 内。
+- `LOGIN_WAIT` 中 `inspect`：
+  - 新 kind 为 `kba/terms/otp/challenge/captcha/home/schedule/login_landing` → 按对应分支继续；
+  - `login_form` 且 `error_kind` 非空（`captcha`/`credentials`/`other`）→ 暂停 `login_rejected_<error_kind>`（EXIT_ONLY，不自动重试账密，避免烧 IP）；
+  - `login_form` 且无错误、30 秒内无进展 → 暂停 `login_stalled`；总等待上限 30 秒/步（条款页 45s/60s 由上述 Python 状态机独立计算）。
+- `loading/unknown` → 继续轮询；`LOGIN_WAIT` 总时限 30 秒，超时 → 暂停 `login_stalled`（截图/页面文本）。
+
+**登录掉线重试**（运行期 `WATCH`/`VERIFYING` 前检查到登录页，修 TD2-14）：
+- `login_retry_used` 初始 False，每次成功读到日历/空日历后重置 False。
+- 页面 `inspect.kind == login_form` 且无 `captcha`/`otp`/`cf_challenge` 挑战且 `error_kind==""` 且 `login_retry_used == False` → 置 `login_retry_used=True`，走一次正常登录流程 `login_action("fill_credentials", ...)`：
+  - 页面为空或预填内容与配置一致（JS 保留相同值不重填）→ 点击 `#continue` 一次，实现"无冲突内容 → 自动重试 1 次"；
+  - 预填内容与配置不一致 → JS 返回 `{kind:"mismatch"}` → **暂停 `credential_mismatch`（EXIT_ONLY，绝不覆盖）**；
+- 否则（有验证/OTP/挑战、`error_kind` 非空、或已重试过）→ 有验证/OTP/挑战走 `MANUAL_WAIT`，错误/已重试走暂停（EXIT_ONLY）。
+
+**条款 + 验证人工门**：任何时刻 `inspect` 返回 `cf_challenge`/`atlas_captcha`/`email_otp` → `MANUAL_WAIT`，绝不自动点击/输入/打码。
+
+静态红线（测试强制，§19）：V3 源码不得出现 `_captcha_solver`、`solve_image`、`_fill_login_captcha`、`ensure_passed`、`_challenge_guard`、`CAPTCHA_SOLVER`、`NET_HEAL`、`turnstilePatch`。
+
+### 9.4 人工验证门（`manual.py`，状态 `MANUAL_WAIT`）
+
+- 进入：`bring_to_front()` + `alerts.raise_event(event_id, level="strong", message, repeat=True)`；消息含原因与**距放号剩余时间**（若存在即将到来的 `r`：`距放号（<post> HH:MM）还有 X 分 Y 秒`；否则显示"距下次放号还有 ..."）；记 `manual_since/manual_reason`，`status.detail` 同步。
+- 每 tick（0.5s）重新 `inspect`/分类，按 `resume_when(kind)` 判定恢复（如 cf_challenge 离开、captcha 离开、otp 离开、first_screen challenge 变 ready）。
+- 恢复：`alerts.resolve_event(event_id)`，清 `manual_since`，记录 `pause_started_at/resume_at`，执行 §10.7 恢复判定；**不重放已提交动作**。
+- 人工验证期间：预算/硬上限/夜间/睡眠/出口看守继续生效；软件不推进轮询节奏；夜间只看窗口置前、终端日志，不出声（§15.1）。
+
+---
+
+## 10. 守候调度器（`scheduler.py` / `releases.py` / `budget.py`）
+
+### 10.1 常量与覆盖（移植 `V2/booking/release.py`）
+
+- `WEEKLY`（`release.py:9-10`）：上海 `(0,15,0)`；北京 `(3,11,0)`；广州 `(1,10,0),(2,9,30)`；沈阳 `(3,12,0)`；武汉 `(3,16,0)`。
+- 默认 `warmup=5m`、`window=30s`、`ready_lead=15m`、`regular=300s ± 30s`（配置可改，夜间校验用配置值）。
+- `next_release(post, now, override)` 移植 `release.py:42-56` 语义；V3 另增 `releases_between(posts, now_lo, now_hi)` 返回区间内所有 `(post, Release)`，供预算与恢复判定。
+- 时区：`CHINA = ZoneInfo("Asia/Shanghai")`。
+
+### 10.2 双领馆调度（`posts` 长度 2 且 P-3 门槛通过）
+
+状态：`rotation_index`（初始化：进入 `WATCH` 时读取当前页面领馆，若在 `posts` 中取该索引，否则 0；页面领馆由 `inspect_calendar` 返回的 `post` 确认，缺失时 0）；`last_switch_mono`；无 `fixed_until` 冗余变量。
+
+每个 tick（用 `now_lb`）：
+
+```
+approaching = [(p, r) for p in posts for r in next_releases(p) if r.at - ready_lead <= now_lb < r.end]
+if approaching:
+    (target, r_target) = min(approaching, key=(r.at, posts.index(p)))
+else:
+    target = posts[rotation_index % len(posts)]; r_target = None
+```
+
+- **无临近放号**：A/B 轮转，每个"普通低频刷新周期"最多检查一个领馆；完成一次 `regular_refresh` 后 `rotation_index += 1`；窗口结束后的第一个普通周期恢复轮转。
+- **临近放号固定（修 TD1-06/TD2-02/TD2-17）**：
+  - `READY_CHECK` 到达 `r.at - ready_lead`（`now_lb`）时，若双领馆且当前页面领馆 != `target`：
+    - 若距上次切换（内存 `last_switch_mono`，或重启后取 `release_state.last_switch_at` 换算）≥ `poll_interval_seconds`（或从未切换）→ 立即执行一次 `select_post` 切换到 `target`，发起前持久化 `release_state.last_switch_at`（fsync），记 `last_switch_mono=now_mono`；随后 `wait_after_action("select_post", rule, reloading=True, deadline=20)` 等待官网重载并核对新文档中的领馆/团体/route；
+    - 若不足一个轮询间隔 → 记录 `switch_deferred_for_interval` 异常日志，最早允许切换时刻 = `last_switch + poll_interval`；配置校验已强制 `poll_interval_seconds <= (ready_lead_minutes - warmup_minutes)*60`，故该时刻不晚于 `r.at - warmup`；
+      - 若 `last_switch + poll_interval < r.at - warmup` → 到点切换；
+      - 若恰好等于 `r.at - warmup` → 允许与 T-5 预热合并（预热刷新用 `select_post`+`wait_after_action(reloading=True)` 代替 `page.get`，两者间隔至少一个完整轮询间隔）；若因时钟偏差导致最早允许时刻 > `r.at - warmup` → 不强行缩短间隔，暂停 `PAUSED(EXIT_ONLY, reason="post_switch_interval_blocked")`；
+    - **无论哪种路径，最迟 T-5 预热完成时必须已位于 `target`。**
+  - 从 T-15 就位检查起直到 `r.end`，`target` 固定为下一放号领馆，不轮转；**窗口内（`[r.at, r.end)`）绝不调用 `select_post`/`open_calendar`/任何切换领馆动作，只查当前已加载且已固定的 `target`**（需求 §7.5/§14.4 #17）；
+  - 进入快速读页前校验 `inspect_calendar("inspect", rule)` 返回的 `post == target`；若不符 → `PAUSED(EXIT_ONLY, reason="post_mismatch")`（不读错领馆、不在窗口内切换）。
+- **切换动作契约（修 TD2-01）**：`inspect_calendar("select_post", rule)` 设置领馆下拉并派发 change → `wait_after_action("select_post", rule, reloading=True, deadline=20)` 必须观察到新文档并核对 `post == target`/团体/route；若返回 `wrong_group`/`post_missing` → 暂停 EXIT_ONLY；若 20 秒未出现目标领馆日历 → 暂停 EXIT_ONLY `post_switch_failed`；切换本身计为本次周期的刷新（不再叠加 `page.get`）。
+- **`late_recovered` 与领馆（修 TD2-02，窗口内绝不切换）**：
+  - 恢复事件发生在窗口内 `[r.at, r.end)` 时，先只读 `inspect_calendar("inspect", rule)`：
+    - 若当前可读日历的 `post != target` → 这是 T-15/T-5 固定不变量被破坏的异常：**直接 `PAUSED(EXIT_ONLY, reason="post_mismatch")`，不切换、不刷新、不读错领馆**；
+    - 否则 `late_recovered` 的唯一 1 次导航固定为 `page.get(CALENDAR_URL, expect="calendar", rule, deadline=20)`（针对当前已加载且已固定的 `target`；不得用 `select_post` 代替）；返回终态后核对 `sample.post == target`，不符 → fsync `late_recovered_failed=true`（若此前尚无成功记录则 `release_ok=false`）并 `PAUSED(EXIT_ONLY, reason="post_mismatch")`；
+  - 恢复事件发生在窗口前（`now < r.at`）时，按上面的 T-15/T-5 固定/切换规则切换到 `target` 后再进入窗口；窗口内页面必须已在 `target`。
+- **改签 + 双领馆**：允许配置，但要求 `P-2.observations.adapter.supports_post_switch is True`（§5.4 #11）；若探针不支持，校验拒绝并引用探针字段，而不是设计单方面禁止。
+
+### 10.3 刷新计划（核心算法，修 TD1-13/TD1-14/TD2-04/TD2-09/TD2-12）
+
+调度状态分为持久化状态与进程内派生状态：
+
+- **持久化部分以 §4.3 `state/release_state.json` 为唯一事实来源**，按窗口键 `post|release_at` 记录：`ready_checked`、`warmup_attempted/warmup_result`、`release_attempted/release_ok/release_failed`、`late_recovered_used/late_recovered_ok/late_recovered_failed`、`missed_reported`；全局 `last_switch_at/last_switch_wall`。启动时读取并覆盖内存；所有“是否已尝试/已成功/已失败”判定只读该文件，禁止仅凭内存或上次 `status.json` 推导。
+- **置位顺序（安全边界）**：发起 `warmup_refresh`/`release_refresh`/`late_recovered` 的导航前，先原子写+fsync 置对应 `*_attempted=true`/`late_recovered_used=true`；导航成功终态后 fsync `warmup_result="ok"`/`release_ok=true`/`late_recovered_ok=true`；失败/超时/分类错误 fsync `warmup_result="failed"`/`release_failed=true`/`late_recovered_failed=true`，若该窗口此前无成功记录则 `release_ok=false`（已有 `release_ok=true` 时仅置失败标志并强制暂停）；记录 missed 前 fsync `missed_reported=true`；`last_switch_at` 在 `select_post` 发起前写入。持久化写失败 → 立即 `PAUSED(EXIT_ONLY, reason="release_state_io_error")`，不发起导航。
+- 进程内派生状态：`last_refresh_mono`、`next_regular_due_mono`、`pause_started_mono/wall`、`resume_event`（定义见 §6.1 步骤 11 与 §10.7）、`fast_read` 标志。
+- 通道角色区分：启动或窗口外恢复进入 WATCH 时 `resume_event=False`（普通启动）；上次运行处于 `MANUAL_WAIT/PAUSED` 且本次是重启时 `resume_event=True`；进程内离开 `MANUAL_WAIT/PAUSED` 也是恢复事件。普通启动落入窗口（`resume_event=False`）**绝不记 `late_recovered`**：未 attempted → 按 `release_refresh` 执行 1 次；已 ok → 本地 `fast_read`；已 failed → 暂停（TD2-09）。
+
+**普通刷新时间锚点**（修 TD1-13）：
+- 每次成功 `regular_refresh` 后：`next_regular_due_mono = now_mono + poll_interval + jitter()`（`jitter() ∈ [-poll_jitter_seconds, +poll_jitter_seconds]`，`jitter=false` 为 0）。
+- 放号窗口结束后（`now_lb >= r.end`）：`next_regular_due_mono = r_end_mono + poll_interval + jitter()`（**以窗口结束 T+window 为锚点**，与 §16.2 一致；不再以 T 为锚点）。
+- 预热后至放号前抑制普通刷新。
+- **预热避让**：若计算出的 `next_regular_due_mono` 落在 `[r.at_mono - warmup_mono - margin, r.at_mono - warmup_mono)`（`margin = max(poll_jitter_seconds, 60)` 秒）→ 直接顺延为 `r.at_mono - warmup_mono`（与预热合并为一次，不出现 1 秒内两次请求）。
+- **暂停冻结节奏（修 TD1-14）**：进入 MANUAL_WAIT/PAUSED 时记录 `pause_started_mono`；恢复时：
+  - 若恢复判定走 `late_recovered`/`missed`（窗口相关）→ 由 §10.7 接管，窗口结束后按 r.end 重锚；
+  - 否则（窗口外恢复）`paused_dur = resume_mono - pause_started_mono`；若 `next_regular_due_mono` 非空则 `next_regular_due_mono += paused_dur`（保留暂停前剩余间隔，不会一恢复就刷新）；若为空则设 `resume_mono + poll_interval + jitter()`。恢复后至少先做只读恢复检查（§12.5），普通刷新仍按顺延后的时刻到来。
+
+**每 tick 的 `due_action(now_lb, snap)`**（按优先级返回下一个动作；窗口恢复判定先由 §10.7 的 `recover_window_state()` 执行并可能直接转入 PAUSED/fast_read/动作）：
+
+1. 若 `now_lb >= hard_cap` / 预算到期 → 由 `budget` 接管（§10.6），不返回刷新动作。
+2. 取 `target` 及对应最近 `r`（§10.2）：
+   - 若 `r` 处于窗口 `[r.at, r.end)`（`now_lb >= r.at` 且 `now_lb < r.end`）：
+     - 若 `win.release_failed or win.late_recovered_failed`（持久化失败记录）→ 不返回动作，由 §10.7/暂停路径保持 `PAUSED(EXIT_ONLY)`（0 导航、无重试）；
+     - 若 `win.late_recovered_used and win.late_recovered_ok` → 本地 `fast_read`（0 导航）；
+     - 若 `win.release_attempted and win.release_ok`：
+       - 普通重启/恢复且无“进程内人工验证中断恢复”时 → 本地 `fast_read`（0 导航，TD2-04）；
+       - 仅进程内从 `MANUAL_WAIT` 恢复且 `resume_event=True` 且 `late_recovered_used=False` → 由 §10.7 按规则执行恰好 1 次 `late_recovered`（置位持久化）；
+     - 若 `win.release_attempted and not win.release_ok and not win.release_failed`（崩溃/强杀发生在尝试后结果落盘前，或因挑战转人工）：
+       - 重启/普通启动（`resume_event` 非进程内人工恢复）→ `PAUSED(EXIT_ONLY, reason="window_action_outcome_uncertain")`（0 导航）；
+       - 进程内 `MANUAL_WAIT` 人工恢复 → §10.7 允许 1 次 `late_recovered`（若未 used），成功后 `release_ok` 由 late 结果互补为 `late_recovered_ok=true`；
+     - 若 `win.release_attempted or win.late_recovered_used` → 不重复发起任何窗口导航，等待窗口结束；否则（`release_attempted=False and late_recovered_used=False`）：
+       - 若本次为恢复事件（`resume_event=True` 且窗口内恢复）→ 由 §10.7 执行 1 次 `late_recovered`（不发 `release_refresh`）；
+       - 否则（fresh start 落入窗口）→ 返回 `release_refresh`（发起前 fsync `release_attempted=true`；不提前抢跑）。
+   - 若 `r` 在未来（`now_lb < r.at`）：
+     - 若 `now_lb >= r.at - ready_lead` 且 `ready_checked == False` → 返回 `ready_check`（纯本地；必要时双领馆切换见 §10.2；完成/发起时 fsync `ready_checked=true`）；
+     - 若 `now_lb >= r.at - warmup` 且 `warmup_attempted == False` → 返回 `warmup_refresh`（发起前 fsync `warmup_attempted=true`；双领馆且页面不在 target 时用 `select_post` 代替 `page.get`）；
+     - 若 `now_lb >= r.at - warmup`（预热已尝试/已做）→ 抑制普通刷新，等待 `r.at`；
+     - 否则按 `next_regular_due_mono` 判断普通刷新（若落在避让区间已顺延）。
+3. 否则（无临近放号）：
+   - 夜间休息或 `only_in_release_window=true` → 不安排普通刷新；
+   - 否则 `now_lb >= next_regular_due_mono` → 返回 `regular_refresh`（发起后设 `next_regular_due_mono = None`，成功后再按上述锚点计算）。
+- **启动先读**：进入 `WATCH` 时立即 `inspect_calendar("inspect", rule)` 一次（不刷新；该样本必须经 §11.1 `RouteTracker` 固化 route）；按结果筛选/处理；若成功读到日历/空，视为 `last_refresh_mono=now_mono`，`next_regular_due_mono = now_mono + poll_interval + jitter()`。
+- **刷新动作执行**：
+  - `warmup_refresh`：导航前已 fsync `warmup_attempted=true`；成功终态（`NavResult.kind` 为 calendar/empty 且新文档已提交）→ fsync `warmup_result="ok"`，进入等待 `r.at`；失败/超时/分类 `network_error/blocked/site_error` → fsync `warmup_result="failed"` 并**单次即暂停**（§14），不重试。
+  - `release_refresh`：导航前已 fsync `release_attempted=true`；`page.get(CALENDAR_URL, expect="calendar", rule)`（双领馆 target 已固定；失败即失败，不用 `select_post` 补救）；成功终态 → fsync `release_ok=true, release_failed=false`，**立即进入 `fast_read`（本地读页）**（TD2-12）；`PageNetworkError`/超时/分类 `network_error/blocked/site_error` → fsync `release_failed=true, release_ok=false`，**单次即暂停**（`PAUSED(EXIT_ONLY, reason="release_refresh_failed")`），本窗口不再发起任何 `release_refresh`/`late_recovered`（跨重启亦由持久化状态阻止）。页面为 challenge/captcha/OTP → 转 `MANUAL_WAIT`（不写 failed），人工完成后按 §10.7 判定恢复。
+  - 成功终态后清空 `skipped_days/observed_months/opened_days/date_only_seen`（§11.2），再进入读页；所有 `inspect_calendar` 结果都经 `RouteTracker.observe()` 记录/校验 route（§11.1）。
+- **放号刷新精度**：主循环等待用 `wait(next_due_mono - monotonic())`；当 `r.at_mono - monotonic() <= 2s` 时 tick 上限降为 0.1s；放号刷新在 `now_lb >= r.at` 后 ≤0.2s 内发起（最多晚 uncertainty ≤1.5s）。
+- **快速读页期**：`[r.at, r.end)` 内只调用 `inspect_calendar("inspect", rule)`，间隔 `random.uniform(0.2,0.5)` 秒（落在 0.2~1s 内；`jitter=false` 0.2s）；不做 `page.get`/`open_calendar`/切换 post；唯一允许的站点请求是选日期/选时段/提交点击本身及 §10.7 的 1 次 `late_recovered`。窗口结束判定用 `now_lb >= r.end`（最多可多读 ≤1.5s，不提前截断）。
+- 每次刷新/切换/missed 写 `events.jsonl`：`{action:"regular_refresh|warmup_refresh|release_refresh|late_recovered|select_post|release_missed", at, post, release_at, result, persisted_state}`。
+
+### 10.4 就位检查（`READY_CHECK`）
+
+- 触发：进入 `WATCH` 时一次；每个临近放号 `r.at - ready_lead` 首次到达（`now_lb`）时一次（每个 `release.at` 一次）；夜间结束（07:00 后首个 tick）一次。
+- 动作（本地检查，**不发起 `page.get` 刷新**）：
+  1. `inspect_calendar("inspect", rule)` / `gates` 当前页；
+  2. 检查 `egress_fresh`、`relay.alive()`、登录态；
+  3. 双领馆且 `target` 不同 → 按 §10.2 执行/安排 `select_post`（这是就位切换，不是刷新；若合并到预热则不在此重复切换）；
+  4. 页面为 challenge/captcha/OTP → 转 `MANUAL_WAIT`，消息与 `status.detail` 包含 `距放号（<post> HH:MM）还有 X 分 Y 秒`（用 `now_lb` 计算；若已过/无则写"距下次放号还有…"）；
+  5. 页面为登录页/掉线 → §9.3 登录或掉线重试；
+  6. 页面为 home/非日历 → `open_calendar` 导航回日历（`page.get(CALENDAR_URL, expect="calendar", rule)`，属恢复导航，仅当前不在日历页时一次）；
+  7. 页面为 calendar/empty/confirmation/choose_post 等 → 就绪；就位检查不刷新页面，因此 `skipped_days` 等筛选临时状态保留（仅成功刷新后清空）；fsync `release_state.windows[key].ready_checked=true`（发起/完成后标记避免重复）。
+- 验收 #11：T-15 页面为 challenge/登录页 → 立即进入 `MANUAL_WAIT`/登录，不等到 T-5；提醒 `strong`。
+
+### 10.5 夜间休息
+
+- 判定：`in_night(now)` 支持跨午夜（默认 `[23:00, 07:00)`）：进入用 `now_ub >= start`（提前 ≤1.5s 静音），退出用 `now_lb >= end`（不提前结束）；`enabled=false` 恒 False。
+- 行为：不执行普通刷新/不放声；主循环 tick ≤1s；Relay + EgressMonitor 60s 采样照常运行；就位检查若落在夜间（如放号 07:05，T-15=06:50）仍做本地检查，若需人工仅窗口置前 + 日志/状态，声音延后。
+- 夜间静默规则（修 TD1-20）：
+  - **进程内事件**（`MANUAL_WAIT`、`PAUSED`、`missed_release_at`、出口熔断等保持进程存活的事件）：`AlertWorker` 不调用 osascript，只写 `run.log`/`events.jsonl`/`status`，加入 `deferred_alerts`；07:00 首个 tick 汇总发送一条 `strong` 摘要（列出待处理项），之后照常。
+  - **致命退出事件**（自检失败、首屏 blocked/network_error、预算/硬上限停机）：进程需退出，无法延迟到 07:00；夜间仅写日志/状态/终端可见（不出声/不发通知），退出码 1。
+  - **夜间出口熔断/睡眠检测**：立即 `relay.stop()`，进入 `PAUSED(EXIT_ONLY, reason=egress_*|system_sleep)`；**进程保持存活**（无任何页面/网络操作）到 07:00，记录 `deferred_alerts` 并在 07:00 发送 `critical` 告警摘要，随后等待人工回车退出（不会自动联网或继续操作）。
+- 07:00 后首个 tick：结束夜间状态、执行一次就位检查、发送夜间汇总；若存在已恢复但夜间静默的 manual/暂停，按状态机继续并触发正常提醒。
+- 夜间配置校验（修 TD2-16）：夜间区间半开 `N = [23:00,24:00) ∪ [00:00,07:00)`；候选闭区间仅取预热开始到放号时刻 `C = [r.at - warmup_minutes, r.at]`（含两端）；`C ∩ N ≠ ∅` 即拒绝该候选放号（窗口 `[r.at, r.end]` 可顺延出夜间，不参与拒绝判定）。例：`07:05` 放号/warmup=5m → `[07:00,07:05]` 与 `[23:00,07:00)` 不相交，通过；`07:00` 放号/warmup=5m → `[06:55,07:00]` 命中 `06:55`，拒绝；`23:00` 或 `22:30` 放号均拒绝（§5.4 #10）。
+
+### 10.6 会话预算与 lifetime 硬上限（`budget.py`，修 TD1-23）
+
+- 起点：`session_start_mono` = 首次成功出口采样时刻；`budget_expires_mono = session_start_mono + max_session_minutes*60`；`hard_cap_mono = session_start_mono + (lifetime_minutes - 5)*60`；展示用 `budget_expires_at = clock.now + remaining`。
+- 每 tick 判定（纯墙钟，不因暂停/夜间冻结）：
+  ```
+  if now_mono >= hard_cap_mono:
+      stop_now("session_hard_cap", "critical")
+  if now_mono >= budget_expires_mono and not allowed_extended:
+      expiry_mono = budget_expires_mono
+      candidates = [r for post in posts for r in releases_of(post)
+                    if r.at - ready_lead <= expiry_wall <= r.end]
+      if candidates:
+          extend_until = min(min(r.end_mono for r in candidates), hard_cap_mono)
+          if now_mono < extend_until:
+              allowed_extended = True
+              # 仅允许该窗口相关动作（预热/放号/快速读页/就位/核对），不安排新普通轮询
+          else: stop_now("session_budget", "strong")
+      else:
+          stop_now("session_budget", "strong")
+  elif allowed_extended and now_mono >= extend_until:
+      stop_now("session_budget", "strong")
+  ```
+  - 窗口集合遍历**所有已配置领馆**（含 override），不是只按 target；多窗口重叠取最小 `r.end`。
+- **`stop_now` 语义**：停止一切页面操作 → 尽力写证据落盘（含 `state.json` 副本，保留 `pending_intent` 不清除）→ `state.phase="paused"`（**非 done**），`status` 记录 `STOPPED/budget` → 提醒（夜间仅日志/状态）→ 按 `window_on_exit` 关/留 Chrome → `relay.stop()` → 终止 caffeinate → 退出码 1。下次启动因有 `pending_intent` 先做只读核对（§12.5）；若扩展期内正处于 `VERIFYING`，同样保留意图与证据。
+
+### 10.7 人工验证/暂停跨放号（恢复判定，修 TD1-10/TD2-02/TD2-04/TD2-09/TD2-18）
+
+**恢复来源**（与 §6.1 步骤 11、§10.3 一致）：
+
+- `resume_event=True` 仅当：a) 进程内离开 `MANUAL_WAIT`（`resume_source="in_process_manual"`，人工验证/OTP 完成后由用户确认继续）或离开 `PAUSED`（`resume_source="in_process_paused"`）；b) 本次启动读取上次运行 `runs/<last_run_id>/status.json` 判定上次处于暂停/人工等待（`phase=="paused"` 或 `state ∈ {PAUSED, MANUAL_WAIT}` 或 `manual_since != null`；`resume_source="restart_from_pause"`，`pause_started_wall` 取上次 `status.updated_at`，缺失/不可读则取 `resume_at_wall`）。
+- 无暂停历史（首次启动、正常退出后重启、上次崩溃但未处于暂停）→ `resume_event=False`（`resume_source="fresh_start"`），不进入 `late_recovered`，窗口内按普通 fresh start 走 `release_refresh` 或由持久化成功态进入 `fast_read`（TD2-09），窗口外按普通节奏。
+- **持久化窗口状态优先于内存/上次 status 推导**：所有判定读取 §4.3 `release_state.json` 的对应窗口记录（不存在按默认全 false 创建，首次写入时落盘）。
+- 暂停/人工等待期间轮询节奏冻结（§10.3），但 `r.at`、预算、硬上限、夜间按绝对时间继续。
+
+**恢复判定算法 `recover_window_state(resume_source, pause_started_wall, resume_at_wall, now_lb)`**：
+
+1. **先把“暂停期间错过的全部窗口”记账（TD2-18）**：仅当 `resume_event=True` 时，取所有已配置领馆的 release `r`，满足 `r.end <= now_lb` 且 `r.end >= pause_started_wall` 且 `r.at <= resume_at_wall`（与暂停区间相交且窗口已结束）。逐一检查持久化记录：
+   - 若 `release_ok or late_recovered_ok` → 已成功，不记 missed；
+   - 否则若 `missed_reported == False` → **先 fsync `missed_reported=true`**，写 `events.jsonl` 事件 `{action:"release_missed", post, release_at, result:"missed"}`，加入本次 `newly_missed` 列表；**绝不补刷**；
+   - 记录完所有后：`status.missed_release_at = max(r.at for newly_missed ∪ 既有未清除)`，`status.missed_releases` 追加 `{post, release_at, missed_at}` 摘要；对全部 `newly_missed` 合并发送**一条** `strong` 提醒（列明每个领馆/时刻与“不补刷，按普通节奏继续”）；把普通节奏按最后结束窗口 `max(r.end)` 重锚为 `max(r.end) + poll_interval + jitter()`。若仅错过窗口（无活跃窗口），到此结束，0 次刷新。
+2. **当前活跃窗口**：取目标放号 `r_target`（§10.2 `target` 对应）满足 `r.at <= now_lb < r.end`（注意用 `now_lb`，不提前/不延后判定）。若不存在 → 窗口外恢复，0 次窗口刷新；按 §10.3 冻结节奏恢复流程。存在时先执行**双领馆只读领馆校验**（§10.2）：只读 `inspect_calendar("inspect", rule)` 若得到可读日历且 `post != target` → 直接 `PAUSED(EXIT_ONLY, reason="post_mismatch")`，不切换、不刷新、不读错领馆；窗口内绝不调用 `select_post`/`open_calendar`。
+3. 对活跃窗口，若 `resume_source == fresh_start`：不做 late 判定，交 §10.3 `due_action`（未 attempted → 1 次 `release_refresh`；已 ok → 0 导航 `fast_read`；已 failed → 暂停；attempted 无结果 → `window_action_outcome_uncertain`）。
+4. 否则（`resume_event=True`，持久化状态优先）按以下互斥分支：
+   ```
+   win = release_state.get(r_target)   # 缺失字段一律 False
+   if win.release_failed:
+       PAUSED(EXIT_ONLY, reason="release_refresh_failed", level="strong")        # 0 导航
+   elif win.late_recovered_failed:
+       PAUSED(EXIT_ONLY, reason="late_recovered_failed", level="strong")        # 0 导航
+   elif win.release_ok or win.late_recovered_ok:
+       if win.late_recovered_used:
+           fast_read()                                                         # 0 导航（本窗口 late 已用）
+       elif resume_source == "in_process_manual" and win.release_ok:
+           # 需求 §8.4/§8.7：放号刷新已成功、快速读页期内被人工验证打断后恢复 → 1 次 late_recovered
+           run_late_recovered_once()                                           # 唯一 1 次导航（见下）
+       else:
+           fast_read()                                                         # 0 导航（重启/其他恢复：TD2-04）
+   elif win.late_recovered_used:        # 无成功、无 failed：上次 late 结果未落盘（崩溃或挑战转人工）
+       if resume_source == "in_process_manual" and 只读 inspect 显示当前页为 calendar/empty:
+           fsync late_recovered_ok=true; fast_read()                           # 0 额外导航
+       else:
+           PAUSED(EXIT_ONLY, reason="window_action_outcome_uncertain", level="strong")  # 0 导航
+   elif win.release_attempted:          # 无成功、无 failed：上次 release 结果未落盘（崩溃或 challenge 转人工）
+       if resume_source == "in_process_manual":
+           run_late_recovered_once()                                           # 人工验证完成后恰好 1 次
+       else:
+           PAUSED(EXIT_ONLY, reason="window_action_outcome_uncertain", level="strong")  # 0 导航（含 TD2-04 崩溃场景）
+   else:                                 # 未 attempted、未 used
+       run_late_recovered_once()           # 人工验证/暂停跨入窗口：恰好 1 次
+   ```
+5. **`run_late_recovered_once()` 契约**：
+   - 发起前**先 fsync** `late_recovered_used=true`（此时窗口键已存在）；写事件 `late_recovered` 起始记录；`late_recovered=true`（status/state 标记，仅此一次）。
+   - 唯一 1 次导航固定为 `page.get(CALENDAR_URL, expect="calendar", rule, deadline=20)`（针对当前已加载且已固定的 `target`；**不得用 `select_post`/`open_calendar` 代替**；Page 新文档校验与 §8.2 一致）。
+   - 成功终态且 `sample.post == target`（单领馆跳过 post 校验）→ fsync `late_recovered_ok=true`（`release_ok` 保持原值），写结果事件，清空 `skipped_days/observed_months/opened_days/date_only_seen`（§11.2），route 经 `RouteTracker.observe` 记录；若仍 `now_lb < r.end` → `fast_read`，否则按普通节奏（以 r.end 为锚点）。
+   - `sample.post != target`（双领馆）或导航失败/超时/分类 `network_error/blocked/site_error` → fsync `late_recovered_failed=true`；若此前无成功则将 `release_ok=false`；写失败事件；`PAUSED(EXIT_ONLY, reason="post_mismatch"|"late_recovered_failed", level="strong")`；**本窗口不再发起任何刷新（跨重启持久化阻止）**。
+   - 页面为 challenge/captcha/OTP → 不写 failed，`late_recovered_used` 已为 true，转 `MANUAL_WAIT`；人工完成后按分支 4（`late_recovered_used && in_process_manual`）只读确认日历后转入 `fast_read`，0 次额外导航，绝不二次刷新。
+6. **不变量与校准**：
+   - 每个窗口键：`release_refresh` 至多 1 次（由 `release_attempted` 持久化保证）；`late_recovered` 至多 1 次（由 `late_recovered_used` 持久化保证）；任一成功/失败后窗口内不再发起同类导航；**任何进程重启/崩溃/EXIT_ONLY 都不能重置这些标志**。
+   - `missed_release_at` 仅由恢复事件对已结束窗口记录；正常运行窗口自然结束不记 missed；同一窗口键 `missed_reported` 只记一次，跨多个窗口逐条事件+汇总提醒。
+   - 暂停发生在放号前并跨过整个窗口：分支 1 逐条记 missed，0 次补刷；暂停期间放号刷新尚未发生且恢复在窗口内：分支 4 最后 else 恰好 1 次 `late_recovered`；`late_recovered` 失败后再次恢复/重启：`late_recovered_failed` 分支 0 导航暂停；`release_refresh` 失败后同窗口重启：`release_failed` 分支 0 导航暂停；`release_refresh` 成功后同窗口重启（非进程内人工恢复）：`release_ok` 分支 0 导航 `fast_read`；写 attempted 后崩溃重启：`window_action_outcome_uncertain` 0 导航暂停。
+
+## 11. 筛选与命中（`filter.py`，修 TD1-01/TD1-02）
+
+### 11.1 规则对象与 calendar payload
+
+```python
+POSTS_EN = {"上海":"SHANGHAI","北京":"BEIJING","广州":"GUANGZHOU","沈阳":"SHENYANG","武汉":"WUHAN"}
+POST_ALIASES = [{"post": zh, "post_en": en} for zh, en in POSTS_EN.items()]
+
+@dataclass(frozen=True)
+class Rule:
+    post: str                 # 当前 target 中文名
+    post_en: str              # POSTS_EN[post]
+    posts: tuple[str, ...]    # 配置顺序
+    names: tuple[str, ...]    # ["SURNAME GIVEN", ...] 大写折叠空白
+    start: str; end: str      # YYYY-MM-DD 或 ""
+    blacklist: frozenset[str]
+    parts: tuple[str, ...]    # morning / afternoon
+    ranges: tuple[tuple[str,str], ...]
+    route: str                # 由 RouteTracker 派生："auto" | "interview" | "waiver"（auto 永不视为已核实）
+    route_verified: bool      # 仅 RouteTracker 置真；true 时 route ∈ {interview, waiver}
+    reschedule_max_date: str|None
+    highlight: dict|None
+    post_aliases: tuple[dict, ...]   # 五城中文/英文映射（appointment_status 用）
+    def calendar_payload(self) -> dict:
+        return {"post": self.post, "post_en": self.post_en, "posts": list(self.posts),
+                "names": list(self.names), "route": self.route,
+                "route_verified": self.route_verified, "highlight": self.highlight,
+                "post_aliases": list(self.post_aliases)}
+```
+
+- `inspect_calendar(action, rule, pick)` 把 `rule.calendar_payload()` 作为第 2 参传给 `calendar.js`（3 参固定），`pick` 为第 3 参（`choose_day` 的 `{date}`、`choose_time`/`submit` 的 `{date, time_slot}`，其余 `{}`）。
+- `post_en` 由 `POSTS_EN` 生成，供 `calendar.js:25 isPost` 接受英文/中英混合领馆选项（`SHANGHAI`、`SHANGHAI (上海)`、`上海`）。
+- **路径状态模型（修 TD2-08）**：`state.route_state`（§4.1）是唯一事实来源；`Rule.route/route_verified` 每次构造/刷新时由它派生，禁止其他代码直接改写。
+
+```python
+@dataclass(frozen=True)
+class RouteState:
+    route: str = "auto"                  # "auto"|"interview"|"waiver"
+    verified: bool = False
+    observed_title_route: str = ""       # ""|"interview"|"waiver"（首次日历标题观察）
+    source: str | None = None            # None|"calendar_first"|"p4_calibration"
+    recorded_at: str | None = None
+
+class RouteTracker:
+    """所有 inspect_calendar 结果（含 calendar/empty/confirmation，任何状态机路径）的必经 choke point。"""
+    def observe(self, sample, *, context: str) -> str:
+        """返回 "" 表示无异常；返回 "route_mismatch" 时调用方必须暂停（EXIT_ONLY），不得继续选择/提交/判成功。"""
+```
+
+  `RouteTracker.observe(sample)` 规则（写 `state.route_state` 必须原子写+fsync 成功后才更新内存 `rule`；同时写 `events.jsonl`）：
+  1. 仅当 `sample.kind ∈ {"calendar","empty"}` 且 `sample.route ∈ {"interview","waiver"}`（明示路线样本）时参与固化：若尚未 `verified` → 置 `route=sample.route, verified=True, observed_title_route=sample.route, source="calendar_first", recorded_at=now`，写事件 `route_recorded`；若已 `verified` 且 `sample.route != route` → 返回 `"route_mismatch"`（暂停）。若 `verified` 且相同 → 通过。
+  2. `sample.kind ∈ {"calendar","empty"}` 且 `sample.route == ""`（generic 标题）：若尚未 `verified` → 记录 `observed_title_route=""`、`recorded_at` 若为空则写入；若 P-4 `observations.portal_templates.route_calibration.generic_calendar_route ∈ {"interview","waiver"}` 存在且 `route_state.recorded_at` 为空（首次样本）→ 置 `route=该值, verified=True, observed_title_route="", source="p4_calibration", recorded_at=now`，写事件 `route_calibrated`；否则保持 `route="auto", verified=False, source=None`（`auto` 永不算已核实；写事件 `route_unverified`）。若已 `verified`（来自显式首样本或 P-4 校准）→ generic 样本通过，但 `rule.route/route_verified` 仍按已核实值供确认页回填。
+  3. `sample.kind == "confirmation"`：若 `verified=False` 或 `route_state.route not in {"interview","waiver"}` → 不写状态，确认核对按 §12.2 判 `unverified_confirmation`；若 `verified=True` 且 `sample.route ∈ {"interview","waiver"}` 且 `sample.route != route_state.route` → 返回 `"route_mismatch"`；`sample.route == ""`（generic 确认页）由 §12.2 结合 `rule.route_verified` 回填核对。
+  4. `sample.kind` 为其他（`choose_post`/`calendar` 无路线/确认页之外）→ 不改状态、不返回异常；脚本自带的 `route_mismatch`/`route_unverified` 仍按原 kind 处理。
+  5. 任何 `inspect_calendar` 调用点（启动先读、READY_CHECK、WATCH、fast_read、RECOVERY、VERIFYING、open_confirmation 后）都必须先经过 `observe`；未经过 `observe` 的样本不得进入筛选/选择/提交/成功判定。
+
+### 11.2 筛选状态机（与 meiqian `worker.py:341-365` 语义一致，修 TD1-01）
+
+状态 `ScreeningState`（在 `filter.py`，由 `booker`/`main_loop` 持有）：
+
+```python
+@dataclass
+class ScreeningState:
+    skipped_days: set[str] = field(default_factory=set)
+    observed_months: set[str] = field(default_factory=set)
+    opened_days: bool = False
+    date_only_seen: str | None = None
+```
+
+- **重置**：每次成功刷新（regular/warmup/release/late_recovered）或 `select_post` 重载后：`skipped_days.clear(); observed_months.clear(); opened_days=False; date_only_seen=None`。`choose_day`/`choose_time` 触发的局部重绘**不清空** `skipped_days`（同 worker：只有 `page.get` 刷新才清）。
+
+每 tick 读取 `sample = inspect_calendar("inspect", rule)`，`kind = sample.kind`；`days` **只使用 `sample.dates` 与 `rule` 计算**（不把 `sample.times` 跨日期使用）：
+
+```python
+def screening_step(sample, rule, state, now_lb) -> Decision:
+    if sample is None or sample.kind in ("access","loading","route_unverified","route_mismatch","wrong_group","post_missing","site_*","payment_gate"):
+        return handle_kind(sample)      # 各分支由 booker/state machine 处理
+    if sample.kind == "empty":
+        return Wait
+    if sample.kind != "calendar":
+        return handle_kind(sample)
+    if sample.get("date_only") is not True:
+        state.date_only_seen = None
+    days = sorted(d for d in sample["dates"]
+                  if valid_date(d, rule, now_lb) and d not in state.skipped_days)
+    if not days:
+        # 同 worker：翻月/打开日期控件/等待
+        if sample.get("next") and sample.get("month") and sample["month"] not in state.observed_months:
+            state.observed_months.add(sample["month"]); return Action("next_month")
+        if sample.get("open_days") and not state.opened_days:
+            state.opened_days = True; return Action("open_days")
+        return Wait
+    day = days[0]
+    if sample["selected_day"] != day:
+        # 先选日期；本轮不读 times（times 属于旧 selected_day）
+        return Action("choose_day", {"date": day})
+    # 仅当 selected_day == day 时，sample.times 才是该日期的时段
+    times = [t for t in sorted(set(sample["times"])) if valid_time(day, t, rule, now_lb)]
+    if times:
+        t = times[0]
+        if sample["selected_times"] != [t]:
+            return Action("choose_time", {"date": day, "time_slot": t})
+        if sample.get("submit"):
+            return ReadyHit(Hit(post=rule.post, date=day, time_slot=t))
+        return Wait
+    # 该日期没有合格时段
+    if sample["times"] or sample.get("full"):
+        # 页面有可选但被偏好/名额过滤掉，或明确已满 → 跳过该日期，下一轮取下一日期
+        state.skipped_days.add(day)
+        return Continue
+    if sample.get("date_only") and not (rule.parts or rule.ranges):
+        if state.date_only_seen == day:
+            return ReadyHit(Hit(post=rule.post, date=day, time_slot=""))
+        state.date_only_seen = day
+        return Wait
+    if sample.get("next") and sample.get("month") and sample["month"] not in state.observed_months:
+        state.observed_months.add(sample["month"]); return Action("next_month")
+    if sample.get("open_days") and not state.opened_days:
+        state.opened_days = True; return Action("open_days")
+    return Wait
+```
+
+- 说明：`sample.times` 仅在 `sample.selected_day == day` 时参与 `valid_time`；最早日期无合格时段时加入 `skipped_days` 后下一轮自动取 `days[1]`（因 `days` 重新过滤掉 skipped），不会永远 `None`。若 `sample.times` 为空且 `full=false` 且非 `date_only`，沿用 worker 的翻月/打开日期控件/等待逻辑。
+- `valid_date(d, rule, now_lb)`：合法 `YYYY-MM-DD`；`d >= now_lb.date().isoformat()`；`start <= d <= end`（空不限）；`d not in blacklist`；改签时 `d <= reschedule_max_date`。
+- `valid_time(day, t, rule, now_lb)`：`datetime.combine(day, time, CHINA) > now_lb`（当天已过时段不算，保守下界避免误杀）；时段偏好：无偏好全通过；否则 `part in parts` 或存在 `lo <= "HH:MM" <= hi`（字符串比较同 `rules.py:43-53`）；只过滤不排序（`times` 已升序，取 `times[0]` 即最早）。
+- 成员/领馆/名额仍由 `calendar.js` 前置校验：`wrong_group`/`post_missing` → 暂停；名额仅在表头匹配 `剩余名额|可用名额|Available|Slots Available` 时按 `remaining >= people.length` 排除不足行（`times` 不包含不足行）；无列不判满。`full` **保持 meiqian 原语义** `!busy && (insufficient || (disabledTime && !times.length))`：因名额不足导致 `times` 为空时 `insufficient=true` → `full=true` → 跳过该日期；若仍有部分合格时段则优先按 `times` 选择，不受 `insufficient` 影响。
+- 选领馆：一次只面对 `rule.post`；多领馆轮转/固定由 `scheduler` 负责（§10.2）。
+
+---
+
+## 12. 自动提交、核对、成功收尾与崩溃恢复（`booker.py`）
+
+### 12.1 命中处理时序（`HIT → SUBMITTING → VERIFYING`，修 TD1-19/TD1-25）
+
+1. `screening_step` 返回 `ReadyHit(hit)`：
+   - **路径已核实门槛（修 TD2-08）**：先检查 `state.route_state.verified is True` 且 `route_state.route ∈ {"interview","waiver"}`；不满足 → **不写意图、不点击**，`PAUSED(EXIT_ONLY, reason="route_unverified", level="strong")`（提示"首次日历路径未核实，请完成 P-4 路线校准后重试"）。
+   - `alerts.raise_event("hit", "strong", f"命中：{hit.post} {hit.date} {hit.time_slot or ''}，正在提交")`；
+   - 设置 `rule.highlight = {"date": hit.date, "time_slot": hit.time_slot, "kind":"hit", "text": f"命中：{hit.post} {hit.date} {hit.time_slot or ''}，正在提交"}`，之后每次 `inspect_calendar` 自动贴高亮/提示条（§15.3）。
+2. **5 秒总预算**：`finish_deadline = monotonic() + 5.0`；本阶段每次 `run_js` 的超时取 `min(5.0, max(0.2, finish_deadline - monotonic()))`；任何等待循环也以 `finish_deadline` 为上限。若在写意图前超时/页面变化 → 清空 `rule.highlight=None`（下次 inspect 清理高亮/横幅），回 `WATCH` 继续筛选（未点击，无意图）。
+3. 选中：
+   - 若 `sample.selected_day != hit.date` → `inspect_calendar("choose_day", rule, {"date": hit.date})`；在下一次 `inspect` 循环等待 `selected_day == hit.date`（≤min(2s, 剩余预算)）；`changed`/页面变化/超时 → 回 `WATCH`（未写意图）。
+   - 若 `hit.time_slot != ""` 且 `sample.selected_times != [hit.time_slot]` → `inspect_calendar("choose_time", rule, {"date":hit.date,"time_slot":hit.time_slot})`；等待 `selected_times == [hit.time_slot]` 且 `submit==true`（≤min(2s, 剩余预算)）；失败/变化 → 回 `WATCH`（未写意图）。
+   - `date_only`：同 worker 两次连续读到同一 `date_only` 日期确认后才算选中（`date_only_seen` 已在 §11.2 实现；此处确认 `sample.submit` 与日期）。
+   - 预算耗尽（`monotonic() >= finish_deadline`）且尚未写意图 → 回 `WATCH`（`highlight=None`）。
+4. **写意图（必须 fsync 成功后才允许点击）**：
+   ```python
+   intent = {"id": uuid4().hex, "action": "book", "post": hit.post,
+             "members": list(rule.names), "date": hit.date, "time_slot": hit.time_slot,
+             "created_at": now_iso(), "criteria_fingerprint": fingerprint(rule), "run_id": run_id}
+   state.set_pending_intent(intent)     # 原子 + fsync；status.state=SUBMITTING, intent_pending=true
+   rule.highlight = {..., "kind":"submitting", "text": f"命中：{hit.post} {hit.date} {hit.time_slot or ''}，已提交，正在核对…"}
+   ```
+   写意图失败（磁盘异常）→ 不点击，暂停 `state_write_failed`（EXIT_ONLY）。
+5. **点击提交**：`submit_call_started_mono = monotonic()`（**核对 60 秒起点**）；`result = inspect_calendar("submit", rule, {"date": hit.date, "time_slot": hit.time_slot})`（timeout 5 秒）；`result` 若含 `kind=="route_mismatch"` 等仍先经 `RouteTracker.observe` 统一判定。
+   - `result == {"kind":"clicked"}`：脚本确认点击前条件满足并已调用 `buttons[0].click()` → 进入 `VERIFYING`；
+   - `result` 是**明确结构化且属于预点击安全集合**（修 TD2-11）：
+     `PRE_CLICK_SAFE_KINDS = {"changed","empty","choose_post","wrong_group","post_missing","loading","route_unverified","route_mismatch","access","payment_gate"} | {"site_challenge","site_blocked","site_rate_limited","site_network_error","site_unavailable"}`
+     证明脚本在点击前返回（meiqian `calendar.js:172-205` 的 `changed`/`access`/`payment_gate` 均在 `click()` 之前返回）→ 先原子清除意图 `state.clear_pending_intent(intent.id)`、`rule.highlight=None`（不再等 60 秒 VERIFYING），再按下表分派：
+     - `changed`/`empty`/`choose_post`/`loading` → 回 `WATCH` 重新筛选/等待（未点击）；
+     - `wrong_group`/`post_missing`/`route_mismatch`/`route_unverified` → `PAUSED(EXIT_ONLY)`（对应 §14 原因；不静默回 WATCH）；
+     - `payment_gate` → `PAUSED(EXIT_ONLY, reason="payment_gate")`；
+     - `access` → 对当前页执行 `gates.classify_current()`：`login/signed_out` → 按 §9.3 登录流程（掉线自动重试 1 次规则，不重放提交）；`challenge`/`captcha`/`otp` → `MANUAL_WAIT`（人工，不自动点击/打码）；`blocked`/`site_blocked`/`site_rate_limited`/`network_error` → 按 §14 单次暂停/熔断；无法归类或异常 → `PAUSED(EXIT_ONLY, reason="page_changed_before_submit")`（不默认回 WATCH）；
+     - `site_blocked`/`site_rate_limited`/`site_network_error`/`site_unavailable` → 按 §14 熔断；`site_challenge` → `MANUAL_WAIT`；
+   - **其余一切**（`result is None`、超时、异常、或不在白名单的任何结构化返回，包括未知新 kind）→ 视为**可能已点击**：保留意图，进入只读 `VERIFYING`，绝不回 WATCH、绝不重点击。
+6. 提交阶段预算/硬上限仍按 wall clock 生效：若恰在预算扩展窗口内允许完成核对到 `min(r.end, hard_cap)`；否则按 §10.6 `stop_now`（保留意图）。
+
+### 12.2 只读核对（`VERIFYING`，上限 60 秒，修 TD1-03/TD1-18）
+
+- 不变量：`pending_intent is not None` 期间**唯一允许的动作**是 `inspect_calendar("inspect"/"open_confirmation")` 与（改签）适配器只读检查；任何路径不得调用 `submit/choose_day/choose_time`。
+- 起始：`verify_deadline = submit_call_started_mono + 60.0`。
+- 每 tick（1 秒）：
+  1. `inspect_calendar("inspect", rule)`：
+     - `kind == "confirmation"`：核对成功条件（全部满足）：
+       - `date == intent.date`；
+       - `time_slot == intent.time_slot`（`date_only` 允许双方空串）；
+       - `post == intent.post`（V3 `calendar.js` 确认页返回规范化 `post: rule.post`；若缺 `post` 字段 → 视为 `unverified_confirmation`，不判成功）；
+       - `members` 集合等于 `rule.names`（脚本已按 `same(names, rule.names.map(norm))` 校验并返回 `members` 规范化数组）；
+       - `reference` 合法（`^[A-Z0-9-]{5,64}$`）；
+       - `route`（修 TD2-08，**必须全部满足**）：① `state.route_state.verified is True` 且 `route_state.route ∈ {"interview","waiver"}`；② `sample.route` 必须为 `route_state.route`（V3 脚本在 `rule.route_verified=true` 时对 generic 确认页回填 `rule.route`；若脚本返回空串/缺失/`"auto"` → 不允许回填，按 `unverified_confirmation` 暂停）；③ `sample.route` 为明示 `interview/waiver` 且与记录不符 → `confirmation_mismatch` 暂停；**`"auto"`/`route_verified=false` 永远不能作为成功匹配值**（不再使用 `sample.route || rule.route` 的空回退公式）；
+       - 全部满足 → `finalize_success(intent, sample)`；字段不一致 → 暂停 `confirmation_mismatch`（保留意图，EXIT_ONLY，不判成功）。
+     - `kind == "unverified_confirmation"` 或确认样本路线缺失/为 `"auto"`/`route_verified=false` → 暂停 `unverified_confirmation`（保留意图，EXIT_ONLY，不判成功，不重试提交）。
+     - `kind == "route_mismatch"` / `wrong_group` / `post_missing` → 暂停（保留意图，EXIT_ONLY）。
+     - `kind in {"calendar","empty","choose_post"}` → 调用 `inspect_calendar("open_confirmation", rule)`（每秒最多 1 次；页面内点击，不 `page.get`），等待确认页（同 worker `pick` 分支只读）；
+     - `kind == "access"` → 用 `gates` 分类：登录页/挑战/blocked/network_error → 暂停（核对阶段不自动登录/不处理验证，保留意图，人工接管）；否则继续尝试 `open_confirmation`；
+     - `blocked/network_error/challenge/site_*` → 按 §14 熔断（保留意图）；
+     - 其余（loading/unknown/None）→ 继续等。
+  2. `monotonic() > verify_deadline` 且仍未确认 → 暂停 `submission_unclear`（保留意图，ENTER_RECHECK；提示"提交结果不明，请人工核对官网；程序不会重复提交"）。
+- 改签场景的核对与旧 reference 判定见 §13.4 统一评估器。
+
+### 12.3 成功收尾（`finalize_success`）
+
+1. 证据（先落盘再改状态）：
+   - `confirmation.png`：`page.get_screenshot(as_bytes="png", full_page=True)`；
+   - 再次 `inspect_calendar("inspect", rule)`，与确认样本一致（允许仅时间戳/动态元素差异的字段级一致：kind/date/time_slot/post/reference/members/route 相同）才继续；页面跳变则回核对循环/暂停；
+   - `confirmation.json`（`kind,post,members,date,time_slot,reference,route,url,checked_at`）、`confirmation.txt`（确认页可见文本关键段）。
+2. 原子更新 `state.json`（fsync）：
+   - `phase="done"`, `done_at=now`, `official_booking={action,intent..., route, confirmed_at, evidence_dir}`, `pending_intent=None`；
+   - 若 `action=="reschedule"`：**同一事务**里 `reschedule.current_appointment = 新预约`、`reschedule.reschedules_remaining -= 1`、追加 history。
+   - 拷贝最终 `state.json` 到 `runs/<ts>/state.json`（0600）。
+3. 页面提示条更新为成功态（`rule.highlight = {"kind":"success","text":"已确认预约 ..."}`，一次 `inspect` 贴条）。
+4. 提醒：`alerts.raise_event("success", "critical", "预约成功：<post> <date> <time>，确认号 <ref>，请保存确认单（证据目录 runs/<ts>/）")`。
+5. 彻底停机：`status.state=DONE` → 关 Chrome（`window_on_exit`）→ `relay.stop()` → caffeinate 退出 → 退出码 0。**不再守候。**
+
+### 12.4 崩溃/强杀恢复矩阵
+
+| 崩溃时点 | 重启后行为 |
+| --- | --- |
+| 选日期/选时段后、写意图前 | 状态无意图 → 正常启动，进入守候重新筛选（重新选择，不直接点提交） |
+| 写完意图、点击前 | 状态有 `pending_intent` → 进入只读核对：官网无确认/无预约 → 60 秒后暂停 `submission_unclear`（不重复点）；官网确认匹配意图 → 成功收尾 |
+| 点击后响应丢失/进程被杀 | 同上：只读核对，匹配意图 → done；不匹配/不明 → 暂停 |
+| 已确认成功但状态未写完 | 若意图仍在 → 只读核对确认页带意图匹配 → 成功收尾；若 `done` 已写入 → 直接提示已完成退出 |
+| 启动核对时官网已有预约（非改签） | 匹配 `official_booking` 或 `pending_intent` → 成功收尾/done；来源不明 → 暂停，绝不提交/取消（需求 §6.4、§14.5 #24） |
+
+### 12.5 恢复检查（`RECOVERY`，所有暂停恢复/重启都经过，修 TD1-18/TD2-03/TD2-08/TD2-10）
+
+1. 若 `state.phase=="done"` → 提示并退出 0（启动最早期）。
+2. **`appointment_status`（V3 `calendar.js` 新动作，修 TD2-03/TD2-10）**：从登录后的首页或 schedule 页执行只读检查，`inspect_calendar("appointment_status", rule)`，返回：
+   ```json
+   {"kind":"appointment_status", "status":"confirmed|has_confirmation_link|no_appointment|indeterminate",
+    "confirmation": {"post":"上海","members":["LI TEST"],"date":"...","time_slot":"...","reference":"...","route":null},
+    "link_selector": "...|null", "positive_marker": "...|null", "detail": "..."}
+   ```
+   **校准模板来源**：仅使用 `probes/P-4.json` 的 `observations.portal_templates`（§5.3）：`no_appointment_positive`、`appointment_markers`、`unknown_containers`、`route_calibration`；缺字段按安全默认（不返回 `no_appointment`）。
+   DOM/文案判据：
+   - **confirmed**：当前页标题/内容命中确认页标题正则（generic/interview/waiver）；用确认解析逻辑（**不要求 `rule.post`**，改用 `post_aliases` 把页面领馆文本映射为中文五城；无法映射 → `indeterminate`）解析 `members/date/time_slot/reference/post/route`；任一必需字段缺失/不一致/有取消文案 → `indeterminate`；
+   - **has_confirmation_link**：满足认证正信号或日历页已渲染上下文；存在可见确认入口（`a/button`，不在顶部提示条/自有高亮节点内，文本匹配统一正则 `确认单|确认预约|确认信|Appointment Confirmation|Print Confirmation|Confirmation Letter`，或 href 含 `/confirmation`，或命中 `portal_templates.appointment_markers`）；存在可见 `unknown_containers`/iframe/未识别容器/`appointment_markers` 命中但无法确定唯一入口 → `indeterminate`；否则 JS 为该唯一可见入口打临时属性 `data-usvisa-v3-status-link="<随机 id>"` 并返回稳定 `link_selector`；Python 用该 selector 调用 V3 `calendar.js` 的 `open_confirmation`（见下）；
+   - **no_appointment（正面证据，修 TD2-03）**：必须**同时**满足以下全部，否则 `indeterminate`：
+     1. 已校准：`P-4.observations.portal_templates.no_appointment_positive` 为非空列表；缺失 → 永不返回 `no_appointment`，直接返回 `indeterminate(detail="empty_state_uncalibrated")`；
+     2. 正面模板命中：列表中至少一项 `{selector, text}` 的元素可见，且其规范化可见文本包含/等于该项 `text`（`text` 为空时仅要求元素可见）；返回 `positive_marker`；
+     3. 上下文成立：存在认证正信号（§9.1 第 9 条）**或**日历页上下文（已识别团体与领馆，或 `empty` 日历 + 新预约入口）；
+     4. 不存在矛盾证据：可见 `appointment_markers` 任一命中、无任何确认入口/确认标题、无可见 `unknown_containers`/`iframe`、无 busy/spinner（`[aria-busy=true],[role=progressbar]` 不可见或不存在）、页面不是 login/challenge/blocked/network/unrecognized；
+     5. 连续 2 次间隔 1 秒的 `appointment_status` 读取结果一致且均满足 1~4；两次之间任一变化 → `indeterminate`；
+   - **indeterminate**：未校准/loading/未渲染完成/在登录页/挑战页/blocked/网络错误/超时（观察上限 20 秒）/任意未知模板、未知容器、iframe、busy、矛盾证据或解析不全。
+   - `confirmation.members` 返回规范化姓名数组；`post` 为映射后的中文 canonical；`route` 仅标题明确时返回 `interview`/`waiver`，generic 返回 `null`（后续核对仅按 §12.2/§13 的严格 route 规则处理）。
+   - **打开确认页（修 TD2-10）**：V3 `calendar.js` 的 `open_confirmation` 支持 `pick.selector`：校验该元素唯一、可见、非自有提示条/高亮节点且位于 `document` 内（拒绝 `script/style/iframe` 等危险节点）后 `.click()`，返回 `{kind:"clicked"}`；selector 失效/不可点时回退统一正则（与 `has_confirmation_link` 同一正则 + `appointment_markers`）找到唯一入口再点击；找不到/多个 → `{kind:"not_found"}`；页面入口资源守卫仍按 `access`/`payment_gate` 先于点击返回。Python 调用 `inspect_calendar("open_confirmation", rule, {"selector": link_selector, "src":"appointment_status"})`：
+     - 返回 `clicked` → 调用 `Page.wait_after_action("open_confirmation", rule, deadline=20)`（见 §8.2：只接受确认页终态，旧页状态不计），在终态上重新 `appointment_status`/确认页解析：解析为 confirmed 且匹配才成功；20 秒内始终为 `calendar/empty/access/loading` 等非确认终态 → `indeterminate(detail="confirmation_open_timeout")`；
+     - 返回 `not_found`/`access`/`payment_gate`/超时/异常 → 按 gates 分类，不能核对则 `indeterminate`（不重复点击已有导航）。
+3. 按模式判定（统一入口 `recover_decide(state, appointment_status, rule, adapter)`）：
+   - 有 `pending_intent`：
+     - `action=="book"`：`confirmed` 且字段匹配意图（post/members/date/time_slot）**且 route 合规**：`state.route_state.verified is True` 且（`confirmation.route == route_state.route`，或 `confirmation.route is None` 且 `P-4.route_calibration.generic_confirmation_route == route_state.route`）→ 成功收尾（§12.3）；`confirmed` 字段不匹配或路线明示不符 → 暂停 `confirmation_mismatch`；`route_state` 未核实/确认路线无法核实 → 暂停 `unverified_confirmation`；`unverified/indeterminate/has_confirmation_link 打不开/no_appointment` → 暂停 `submission_unclear`（保留意图，不重复点）；**任何情况下 `"auto"`/空回退不能判成功**；
+     - `action=="reschedule"`：调用 §13.4 `evaluate_reschedule_outcome(page, intent, adapter)`（读取新确认 + `adapter.read_old_reference_state`），按结果表执行（可能成功收尾/暂停/最高告警）；
+   - 无 `pending_intent`，非改签：
+     - `confirmed` 且匹配 `official_booking`（post/members/date/time_slot/reference；route 按上一行规则核对，不匹配 → `confirmation_mismatch`；route 未核实 → `unverified_confirmation`）→ 标记 done，提示退出；
+     - `confirmed` 但不匹配（来源不明）→ 暂停 `existing_appointment_unknown`（EXIT_ONLY，绝不提交/取消）；
+     - `has_confirmation_link` 打不开 / `indeterminate`（含未校准 `empty_state_uncalibrated`、未知模板、iframe、busy）→ 暂停 `existing_status_unclear`（EXIT_ONLY）；
+     - `no_appointment`（已校准正面证据且两次一致）→ 继续；
+   - 无 `pending_intent`，改签：
+     - 先做双源校验（§13.2）；`confirmed` 必须等于 `reschedule.current_appointment` 全字段（post/date/time_slot/reference/members，route 规则同上）→ 否则暂停 `reschedule_current_mismatch`；`no_appointment`/`has_confirmation_link` 打不开/`indeterminate` → 暂停 `reschedule_current_unclear`；
+4. 恢复检查只做 `inspect`/`appointment_status`/`open_confirmation`（含其确认页终态等待）/`open_calendar` 导航，绝不提交或修改官网数据；`open_calendar` 导航同样经 `Page.get`/`wait_after_action` 新文档校验。
+5. 通过后由 `RouteTracker` 在首次日历/空样本固化或校验 `route_state`（§11.1；若之前已核实则跨运行保留，冲突则 `route_mismatch` 暂停）、初始化 `rotation_index`（§10.2）、清空筛选状态、进入 `WATCH`（或 `WAITING_START`）。**不得清除 `pending_intent`**（只能由成功收尾或明确预点击返回清除）。
+6. **恢复判断全程经过 `RouteTracker.observe`**：`appointment_status.confirmed` 及后续日历样本都不得绕过 route 记录/冲突校验（TD2-08）。
+
+---
+
+## 13. 改签（`reschedule.py`，仅 `reschedule.enabled=true` 且 `probes/P-2.json` 通过时可达，修 TD1-12/TD1-24/TD1-29）
+
+### 13.1 适配器边界（等 P-2 校准真实官网）
+
+```python
+@dataclass(frozen=True)
+class VerifyResult:
+    ok: bool | None            # True=全字段未变；False=变化；None=不确定/无法读取
+    navigated: bool = False    # True=适配器为核对进行了导航（原选中态可能丢失，调用方必须重选确认）
+
+class RescheduleAdapter(Protocol):
+    def verify_current(self, page, rule, expected) -> VerifyResult
+        # 契约（修 TD2-13）：默认必须非破坏性（当前页只读，不导航、不改变已选日期/时段/提交态）；
+        # 若实现不得不导航，必须如实返回 navigated=True，调用方按 §13.3 重选后才能写意图。
+    def open_entry(self, page) -> None                                  # 进入"更改预约"（P-2 记录入口）
+    def submit_intent(self, page, intent, hit) -> dict                  # 走官网改签提交，返回 clicked/changed/mismatch/timeout...
+    def read_old_reference_state(self, page, old_ref) -> "present|gone|unknown"  # 只读；必要时只读导航到预约记录
+```
+
+- `ProbeConfiguredAdapter`：参数全部来自 `probes/P-2.json` 的 `observations.adapter`（必填键见 §5.3）：`entry`、`confirmation_detection`、`old_reference_check`、`supports_post_switch`；P-2 未通过时配置校验拒绝，适配器不实例化。
+- 离线测试用 `FakeRescheduleAdapter` 覆盖全分支；真实适配器在 P-2 完成后补齐并人工低频验证。
+
+### 13.2 状态双源（`state.reschedule`，全字段比较）
+
+- 首次启用：`state.reschedule is None` → 写入配置的 `current_appointment`（`members` 固化自全局/配置）、`reschedules_remaining`、`bootstrap_from_config_at=now`。
+- 之后每次启动（`phase != done`）：读状态与配置比对**全部字段** `current_appointment.post/date/time_slot/reference/members`（顺序无关集合比较）与 `reschedules_remaining`；任一不一致 → 暂停 `config_state_mismatch`（EXIT_ONLY，提示"配置与状态不一致，请人工决定采用哪个；程序不会静默回滚次数或覆盖状态"）；不自动覆盖任何一方。
+- 计数只在成功收尾的同一原子写中 `-1`；崩溃重启不会重复扣减。
+
+### 13.3 改签筛选与提交（修 TD1-12）
+
+- 筛选追加约束：`new_date <= current_appointment.date - min_advance_days`（按日历日，只比日期忽略时段）；仍受日期范围/黑名单/时段偏好/名额/成员约束。
+- 命中后顺序（**严格顺序**，修 TD2-13）：
+  1. 先过 §12.1 第 1 步的路径已核实门槛（`route_state.verified is True`，否则 `PAUSED(EXIT_ONLY, reason="route_unverified")`）；
+  2. 通过 `adapter.open_entry` 进入改签流程（如页面需要），选中新日期/时段（复用 §12.1 选中步骤与 5 秒预算；命中高亮同 §15.3），并用 `inspect_calendar("inspect", rule)` 确认 `selected_day == hit.date`、`selected_times == [hit.time_slot]`（date_only 按日期确认）且 `submit` 可用；
+  3. **写意图前调用 `adapter.verify_current(page, rule, state.reschedule.current_appointment)`** 核对当前预约全字段（post/date/time_slot/reference/members）：
+     - `ok is False` 或 `ok is None` → **不写意图**，暂停 `reschedule_current_changed`（EXIT_ONLY）；
+     - `ok is True` 且 `navigated is False` → 再 `inspect_calendar("inspect", rule)` 确认选中态仍满足 `selected_day == hit.date`、`selected_times == [hit.time_slot]`、`submit == True`；若选中态丢失（页面自行重绘）→ 视为需要重选，进入下一分支；
+     - `ok is True` 且（`navigated is True` 或选中态丢失）→ **重新 `adapter.open_entry` + `choose_day` + `choose_time`**（带独立 5 秒选择预算、`finish_deadline` 上限），随后**再次 `inspect_calendar("inspect", rule)` 连续两次确认** `selected_day == hit.date`、`selected_times == [hit.time_slot]`、`submit == True`；重选失败/超时/页面变化 → 不写意图，回 `WATCH`（或无法识别按 §14.3 看门狗）；绝不在未确认选中态时写意图/提交；
+  4. 选中态已确认后才 `state.set_pending_intent({action:"reschedule", previous_reference: old_ref, ...})`（fsync）；
+  5. 立即 `adapter.submit_intent(...)`；`clicked`/`None`/未知 → `VERIFYING`（只读，≤60s，起点同 §12.1 的 `submit_call_started_mono`）；明确未点击且无副作用的结构化返回 → 走 §12.1 预点击安全白名单分派并清意图（仅白名单；不确定一律保留意图核对）。
+- 若当前预约领馆与目标领馆不同（如现约广州想改上海）：`current_appointment.post` 只要求为五城之一，**不要求属于目标 `posts`**；双领馆+改签组合允许但受 P-2 `supports_post_switch` 约束（§5.4 #11）。
+
+### 13.4 统一结果评估（VERIFYING 与 RECOVERY 共用，修 TD1-29）
+
+```python
+def evaluate_reschedule_outcome(page, intent, adapter, rule, st) -> Outcome:
+    new = read_new_confirmation(page, rule)       # confirmed(match/mismatch) | unverified | absent
+    old = adapter.read_old_reference_state(page, intent["previous_reference"])  # present/gone/unknown
+    ...
+```
+
+| 新预约状态 | 旧 reference | Outcome | 动作 |
+| --- | --- | --- | --- |
+| confirmed 且全字段匹配意图 | gone | success | §12.3 成功收尾（同事务扣减次数） |
+| confirmed 且全字段匹配意图 | present | `reschedule_old_still_present` | 暂停 EXIT_ONLY（绝不自动取消） |
+| confirmed 且全字段匹配意图 | unknown | `reschedule_old_state_unknown` | 暂停 EXIT_ONLY |
+| confirmed 但字段不匹配 | 任意 | `confirmation_mismatch` | 暂停 EXIT_ONLY（保留意图） |
+| unverified_confirmation / indeterminate | gone | **`reschedule_old_gone_new_unconfirmed`** | **critical 最高级熔断告警**（提示立即人工核对官网/必要时联系领馆；不重试、不判成功） |
+| unverified_confirmation / indeterminate | present/unknown | `unverified_confirmation` | 暂停 EXIT_ONLY（保留意图） |
+| absent（no_appointment/无确认链接） | gone | **`reschedule_old_gone_new_unconfirmed`** | **critical 最高级熔断告警** |
+| absent（no_appointment/无确认链接） | present/unknown | `submission_unclear` | 暂停 ENTER_RECHECK（保留意图，人工回车只重跑只读评估） |
+
+- 评估在 60 秒核对期内周期执行；旧 reference 检查若需要只读导航，走适配器定义的只读页面/按钮，不做提交类操作；超时仍未确认新预约但旧已 gone → 最高告警；60 秒到期仍不明 → 按上表最接近状态处理（至少 `submission_unclear`，不得判成功）。
+
+---
+
+## 14. 熔断、人工恢复与异常处理矩阵
+
+### 14.1 状态与统一机制
+
+- `PAUSED` 字段：`reason`、`level`（strong/critical）、`resume_policy`：
+  - `MANUAL_WAIT`：页面自动恢复（challenge/captcha/OTP）→ 自动继续；
+  - `ENTER_RECHECK`：人工在终端按回车 → 重新做只读恢复检查（§12.5）/状态相关只读核对，通过才继续；
+  - `EXIT_ONLY`：人工按回车或 Ctrl+C → 保存状态、关闭资源、退出（需重启）。
+- 统一动作：记录事件与证据（截图/页面文本/状态快照，尽力而为）→ `status.last_error` → `alerts` → 停止页面自动操作（保留窗口与现场）。出口/睡眠类先 `relay.stop()`。
+- **不自动重试**：任何异常路径不循环重试同一网络请求；`ENTER_RECHECK` 只有人工回车才重新只读核对。
+- Ctrl+C / SIGTERM：主循环捕获 → 保存状态（不丢已写意图）→ 拷贝 `state.json` 到运行目录 → 关闭资源（按 `window_on_exit`）→ 退出码 130/0。
+
+### 14.2 异常→动作对照（对齐需求 §9 全表）
+
+| 场景 | 判定来源 | 级别/恢复策略 | 动作要点 |
+| --- | --- | --- | --- |
+| 配置/环境校验失败、时钟无法估算、防休眠失败、profile 锁、单实例 | §6 | strong / — | 不打开浏览器，退出 1（夜间仅日志/终端） |
+| 首屏 blocked | §8.4 | strong / — | 关窗口 + relay.stop() + 提示换 session/供应商 + 退出 1 |
+| 首屏 network_error（含超时/site_error/unobserved） | §8.4 | strong / — | 关窗口 + relay.stop() + 通知 + 退出 1 |
+| 首屏 challenge | gates | strong / MANUAL_WAIT | 置前+强提醒，人工完成后继续登录 |
+| 运行期页面加载/刷新网络错误、超时（单次） | `PageNetworkError` / classify `network_error` | strong / EXIT_ONLY | 立即暂停，不重试刷新；提示确认代理后重启并先核对官网状态 |
+| 出口采样过期(>85s)/失败/IP 变化/Relay 租约到期 | EgressMonitor | strong / EXIT_ONLY | 立即 `relay.stop()` + 暂停；通知含新旧 IP/过期时长；重启换 session；夜间保持进程到 07:00 汇总 |
+| 系统睡眠/唤醒检测 | §6.3 | critical / EXIT_ONLY | 立即 `relay.stop()` + 暂停 + 通知 |
+| caffeinate 进程退出/断言消失 | power | critical / EXIT_ONLY | 暂停 + 通知"防休眠失效" |
+| 会话预算到期/硬上限 | budget | strong(critical hard cap) / — | §10.6 立即停机（扩展窗口除外）+ 提醒"换新会话重启"；保留意图 |
+| Cloudflare/Turnstile 挑战 | gates/login.js | strong / MANUAL_WAIT | 置前+强提醒；不自动点击；人工完成后继续，不重放提交 |
+| atlasCaptcha | login.js | strong / MANUAL_WAIT | 不自动打码/不自动填充；提示人工；恢复后继续 |
+| KBA 未匹配/多命中/被拒/预填冲突 | login.py/login.js | strong / EXIT_ONLY | 暂停不空转（不移植 3 轮重试）；提示补答案/人工处理后重启 |
+| 邮箱 OTP | login.js | strong / MANUAL_WAIT | 置前+强提醒；人工在窗口完成整个 OTP 步骤；检测离开后继续 |
+| 登录掉线 | login.js | strong / 见 §9.3 | 无挑战/无 captcha/无 OTP/`error_kind==""`/未重试过 → 调 `fill_credentials` 自动重试 1 次（预填为空或与配置一致保留同值点击；预填不一致 JS 返回 mismatch → 暂停 `credential_mismatch` 不覆盖）；有验证/OTP/挑战/错误/已重试 → 暂停或人工 |
+| 登录账密/验证码错误、预填冲突 | login.js | strong / EXIT_ONLY | 暂停，绝不覆盖、不自动重试账密 |
+| Access Denied / HTTP 401/403/429 / 限流 / 1015 / 1020 | gates/login.js/calendar | strong / EXIT_ONLY | 立即暂停，不刷新重试；提示人工确认稍后重启 |
+| 团体成员不符 `wrong_group` / 领馆缺失 `post_missing` / `route_mismatch` / `route_unverified` / 切领馆失败 | calendar.js/login | strong / EXIT_ONLY | 暂停，不自动继续 |
+| 既有预约状态无法确认（`appointment_status` 未校准空状态 `empty_state_uncalibrated` / 未知模板 / iframe / 打开确认页失败 / 两次读取不一致） | calendar.js | strong / EXIT_ONLY | 非改签无意图 → `existing_status_unclear`；有意图 → `submission_unclear`；改签 → `reschedule_current_unclear`；绝不当作无预约继续预约 |
+| 路径未核实（`route_state.verified=false` 或 generic 未 P-4 校准） | RouteTracker | strong / EXIT_ONLY | 不写意图不提交 → `route_unverified`；待 P-4 `route_calibration` 或显式路径日历样本核实后重启 |
+| 页面改版/无法识别日历 | 看门狗（连续 60 秒无进展） | strong / ENTER_RECHECK | 暂停 + 截图/页面文本；人工检查页面后回车再核对 |
+| 提交点击超时/结果不明 | booker | strong / ENTER_RECHECK（只读） | 停点；只读核对 ≤60 秒；`unverified_confirmation`→暂停不判成功；`submission_unclear`→暂停保留意图；回车只重跑只读核对，永不重复提交 |
+| 改签当前预约变化/旧预约残余/旧消失新未确认 | reschedule | strong/critical / EXIT_ONLY | 见 §13.4；旧消失新未确认 = **critical 最高级告警** + 停止一切自动操作 |
+| 配置与状态双源不一致 | state | strong / EXIT_ONLY | 暂停人工决定，不静默覆盖/回滚 |
+| 预约成功 | booker | critical / — | 证据 → done → 强提醒 → 彻底停机（退出 0） |
+| 人工暂停/主动停止（Ctrl+C） | 信号 | — | 保存状态（含意图）→ 拷贝 state.json → 按 `window_on_exit` → 退出 |
+
+### 14.3 页面无法识别看门狗（60 秒）
+
+- 仅在 `WATCH`/`VERIFYING` 中计算：`progress_key = (kind, repr(sample), len(skipped_days), len(observed_months), bool(pick))`（沿用 `worker.py:393-397`）；若 `progress_key` 变化则重置 `progress_since_mono`；当 `kind` 为 `unrecognized_calendar`/`loading`/连续 `None` 且 `monotonic()-progress_since_mono > 60` → 暂停 `ENTER_RECHECK` + 证据（`page-unrecognized.txt`、截图）。
+- 人工等待、系统正常导航加载（≤20 秒）不计入看门狗；`access/confirmation/payment_gate` 不计入（各自分支处理）；`payment_gate` 直接转 `PAUSED(EXIT_ONLY, reason="payment_gate")`（V3 不负责缴费，需求 §2.2）。
+
+### 14.4 全局守护与墙钟
+
+- 主循环每 tick 无条件执行 `global_guards()`：停止信号 → 睡眠/唤醒检测（§6.3）→ 预算/硬上限（§10.6）→ `EgressSnapshot.breaker` → `relay.alive()`/`egress_fresh()`（页面动作前 `PageGuard.require_safe()`）→ caffeinate 周期断言（每 60s）→ 夜间标志 → 提醒心跳。任何状态（含 `MANUAL_WAIT`/`PAUSED`/`WAITING_START`）下都运行。
+- 页面前安全检查：统一 `PageGuard.require_safe()`（§7.3），不只看 egress 时间戳，也看 Relay 存活与 breaker。
+- 夜间致命/非致命事件处理见 §10.5 与 §15.1。
+
+---
+
+## 15. 提醒、页面高亮、脱敏与证据
+
+### 15.1 提醒器（`alerts.py`，修 TD1-16/TD1-20）
+
+- 级别：`info`（仅日志）、`strong`（系统通知 + 声音 "Glass" + 终端醒目行，重复）、`critical`（通知 + 声音 "Basso" + 终端，重复；用于预约成功、改签最高告警、硬上限、睡眠/防休眠失效）。
+- 事件与级别：命中（即将提交）`strong`；人工验证请求 `strong`；首屏 blocked/network_error `strong`；自检失败 `strong`；页面网络错误/无法识别 `strong`；出口 stale/mismatch `strong`；改签旧消失新未确认 `critical`；改签旧仍在 `strong`；预约成功 `critical`；会话预算到期 `strong`、硬上限 `critical`；错过放号窗口 `strong`。
+- 实现：
+  - `osascript -e 'display notification "<redacted message>" with title "美签守候 V3" sound name "Glass|Basso"'`（转义沿用 `manual_verification._quote` 并补全单引号/换行处理）；终端打带时间前缀醒目前缀。
+  - 重复：`AlertWorker` 线程维护 `{event_id, level, message, created_mono, repeats, deferred}`；每 `alert_repeat_seconds`（30）重复，直到 `resolve_event(event_id)`（任务恢复/确认）、`ack_all()`（终端回车）或达到 `alert_max_repeats`（20）/次；同一事件不叠加多个重复器。
+  - 夜间静默：夜间 `AlertWorker` 不调用 osascript（不发通知/声音），仅写 `run.log`/`events.jsonl`/`status`，加入 `deferred_alerts`；07:00 首个 tick 发一条 `strong` 汇总（列出待处理项/延迟事件）；致命退出事件按 §10.5 直接退出不 deferred。
+
+### 15.2 脱敏（`redact.py`，修 TD1-26）
+
+- `Redactor` 注册秘密值：`USVISA_PASSWORD`、所有安全答案值、`IPROYAL_PASS`、拼接后的代理密码、`PROXY_PASS`；长值优先替换为 `[REDACTED]`。
+- 应用于：`run.log`/`events.jsonl` 文本、通知/终端消息、`status.json` 文本字段、异常字符串与 traceback（`traceback.format_exception` 后再 redact）、状态快照文件（已排除秘密字段）。
+- 禁止记录：`run_js` 参数（KBA 答案/账密仅经参数传递，日志只记 action 与耗时）；`login.js inspect` 只返回布尔/分类（不返回预填值/KBA 已有值）；`config`/`secrets` 原值；JS 异常原文（`Page.run_js_raw` 转 `PageActionError(action, type_name)`）。
+- 秘密对象 dataclass `repr=False`/自定义 `__repr__` 只输出占位符。
+- 页面文本只在异常/证据文件保存（目录 700/文件 600），不写入 `status.json`/通知。
+
+### 15.3 页面高亮与顶部提示条（`calendar.js`，修 TD1-18）
+
+- 注入自有节点/类名（前缀 `usvisa-v3-`），不改官网节点层级、不改表单结构/数据：
+  - `<style id="usvisa-v3-style">`：`.usvisa-v3-hit { outline: 3px solid #e53935 !important; box-shadow: 0 0 0 3px rgba(229,57,53,.35) !important; }`、`.usvisa-v3-banner { position:fixed; top:8px; left:50%; transform:translateX(-50%); z-index:2147483647; pointer-events:none; background:#b71c1c; color:#fff; padding:10px 18px; font:600 15px/1.4 -apple-system,'PingFang SC',sans-serif; border-radius:6px; box-shadow:0 2px 10px rgba(0,0,0,.35); white-space:nowrap; }`、`.usvisa-v3-banner.success { background:#1b5e20; }`。
+  - `<div id="usvisa-v3-banner" class="usvisa-v3-banner [success]" role="status">文本</div>` append 到 `document.body`（固定定位、`pointer-events:none`）。
+- 每次脚本入口调用 `applyHighlight()`：`rule.highlight == null` → 移除自有 class/banner；否则匹配日期/时段控件加 `.usvisa-v3-hit`，banner 不存在则重建/更新文本；重渲染后旧节点丢失，下次 `inspect` 自动重贴。
+- **清理/状态时机**：
+  - `hit`：`kind:"hit"` 文案"命中：… 正在提交"；
+  - 选中失败/超时回 `WATCH`（未写意图）：`rule.highlight = None`，下次 inspect 清除；
+  - 写意图/提交后：`kind:"submitting"` 文案"已提交，正在核对…"；
+  - 成功：`kind:"success"` 文案"已确认预约 …"；
+  - 暂停/熔断：`kind:"paused"` 文案"已暂停：<原因简述>（命中项保留高亮）"，保留命中日期/时段高亮（辅助人工），不再显示"正在提交"；恢复进入新 WATCH 时清空 `highlight=None`。
+- 高亮不影响识别/点击：所有控件查找排除 `#usvisa-v3-banner`/`.usvisa-v3-*`；banner `pointer-events:none`；验收 #18 验证重渲染后 class 与 banner 自动恢复且提交成功。
+
+### 15.4 证据与原子写（`evidence.py`，修 TD1-18/TD1-22）
+
+- 每次运行 `runs/<YYYYMMDD-HHMMSS>/`（0700），文件 0600；
+- 写入：`status.json`、`run.log`、`events.jsonl`、`screenshots/first-screen.png`、`after-login.png`、`hit-<HHMMSS>.png`、`after-submit.png`、`confirmation.png`、`anomaly-<reason>.png`、`page/anomaly-<reason>.txt`、`confirmation.json`、`confirmation.txt`、`state-snapshots/<reason>.json`、**`state.json`（最终状态副本：成功收尾、暂停/停止、Ctrl+C、自检失败后如有状态时写入）**；
+- **原子写与 fsync 边界**：
+  - `atomic_write_text/bytes/json(path, data, fsync=True)`：同目录 `NamedTemporaryFile` → `os.chmod(0o600)` → write+flush → `fsync(fd)` → `os.replace` → `fsync(dir)`；
+  - `state.json`、`pending_intent`、`confirmation.json/.png/.txt`、`state.json` 副本、`state-snapshots/*` 必须 `fsync=True`；
+  - `status.json` 心跳（1 秒/字段变化）用 `fsync=False` 原子写（避免 3600 次/小时 fsync 和目录 fsync），仅崩溃后状态可能落后 ≤1 秒，可接受；
+  - `run.log`/`events.jsonl` 行缓冲 flush（不逐行 fsync）。
+
+---
+
+## 16. 关键时序
+
+### 16.1 启动到守候
+
+```
+parse config/env → §5.4 全量校验 → done 检查 → flock → Chrome 检查 → 清残留自有 Chrome
+→ profile SingletonLock 检查 → caffeinate + 存活/pmset 断言
+→ Relay.start（租约看守线程已启动，lease=None）
+→ 出口采样1（成功→session_start_mono, relay.set_lease(+lifetime)）→ ≥1s → 出口采样2
+→ 校验一致/预期IP/耗时≤10s → 时钟估算（Date 头或 sntp）→ 读取 release_state.json（非法→自检失败）
+→ 读取上次 runs/<last_run_id>/status.json → 计算 resume_event/resume_source（上次 paused/manual→恢复；否则 fresh_start）
+→ EgressMonitor 启动 → 拉起可见 Chrome（经 Relay）→ page.get(SignIn) 首屏分类（新文档校验）
+→ [challenge 人工 / blocked·network_error·超时 停机]
+→ LOGIN（账密→KBA/OTP/Captcha/CF 人工门→条款 Python 状态机+real_click→home；公开首页→SignIn）
+→ RECOVERY（appointment_status（P-4 校准模板）+ 双源/意图核对）→ RouteTracker 观察首个日历样本
+→ 初始化 rotation → 若 resume_event 且窗口内按 §10.7 recover_window_state
+→ manual_start? 等待回车
+→ READY_CHECK（启动就位检查）→ WATCH（先本地 inspect 一次，不刷新；RouteTracker 持续观察）
+```
+
+### 16.2 放号窗口（单领馆，无异常）
+
+```
+T-15m  就位检查（本地 inspect + 出口新鲜度；必要时人工，消息含剩余时间；双领馆按 §10.2 切换/fsync last_switch_at）
+T-5m   fsync warmup_attempted=true → 预热刷新恰好 1 次（双领馆 select_post 代替 page.get；新文档校验）
+        成功→fsync warmup_result="ok"；失败→fsync warmup_result="failed" 并单次暂停
+T      fsync release_attempted=true → 放号刷新恰好 1 次（仅 now_lb >= T 才发起；page.get + 新文档校验）
+        成功→fsync release_ok=true → 进入 fast_read；失败→fsync release_failed=true/release_ok=false → 单次暂停、不重试
+T..T+30s  本地 inspect 循环 0.2~0.5s（0 导航/无切换 post/不 page.get；每样本经 RouteTracker.observe；直到 now_lb >= r.end）
+          命中（要求 route_state.verified=true 且 route ∈ {interview,waiver}）→ 高亮+提示条 → choose_day → choose_time（≤5s）
+          → 写意图(fsync) → submit（run_js 5s；点击前安全 kind 清意图按 §12.1 分派）
+          点击成功/结果不明 → VERIFYING 只读核对 ≤60s（从 submit 调用前起算）→ 成功收尾或暂停
+T+30s  下一次普通刷新 = T+30s + 5m ± 30s 抖动（预热避让/暂停冻结规则见 §10.3；窗口内至多 release_refresh 1 次 + 允许的 late_recovered 1 次）
+```
+
+### 16.3 人工验证跨放号（持久化 release_state + 窗口内绝不切 post，修 TD2-02/TD2-04/TD2-09/TD2-18）
+
+```
+场景 A（暂停发生在放号前，未 attempted）：
+T-2m   页面出现 CF 挑战 → MANUAL_WAIT（pause_started_at 记录），置前+强提醒
+T+10s  人工完成并回车 → 恢复判定：resume_now_lb ∈ [T, T+30s)，窗口持久化全 false，resume_event=True
+       → 双领馆只读校验 post：!=target → PAUSED(EXIT_ONLY, post_mismatch)（不切换不刷新）
+       → 先 fsync late_recovered_used=true，late_recovered=true
+       → 恰好 1 次 page.get(CALENDAR_URL, expect="calendar", rule)（绝不用 select_post/open_calendar）
+       → 成功：fsync late_recovered_ok=true；仍在窗口→fast_read(0 额外导航)；否则按 r.end 重锚
+       → 失败/超时/分类错误：fsync late_recovered_failed=true、release_ok=false → PAUSED(EXIT_ONLY, late_recovered_failed)，不再刷新
+       （若 page.get 遇 challenge → 转 MANUAL_WAIT，used 保持 true；人工完成后再恢复仅在只读确认日历后 fast_read，0 额外导航，绝不二次刷新）
+
+场景 B（放号刷新成功后被人工验证打断，进程内恢复）：
+T+2s   release_ok=true 持久化；页面 challenge → MANUAL_WAIT
+T+15s  人工完成 → in_process_manual + release_ok=true + late_recovered_used=false → 恰好 1 次 late_recovered（同上契约）；失败单次暂停不二次
+
+场景 C（同窗口重启）：
+T+12s  上次 release_ok=true、PAUSED/MANUAL_WAIT 退出 → 重启 resume_source=restart_from_pause
+       → release_state 显示 release_ok=true → fast_read（0 导航，不 late_recovered、不误记 missed）
+T+5s   上次 release_failed=true → 重启仍 PAUSED(EXIT_ONLY, release_refresh_failed)（0 导航）
+T+5s   上次 late_recovered_failed=true → 重启仍 PAUSED(EXIT_ONLY, late_recovered_failed)（0 导航）
+       上次 attempted=true 但 ok/failed 未落盘（崩溃）→ PAUSED(EXIT_ONLY, window_action_outcome_uncertain)（0 导航）
+
+场景 D（普通首次启动落入窗口，TD2-09）：
+T+10s  fresh_start → 不记 late_recovered；未 attempted → 按 release_refresh 恰好 1 次（fsync attempted 后导航）
+
+场景 E（恢复时窗口已过 / 暂停跨多个窗口，TD2-18）：
+T+45s  人工恢复 → 对所有在暂停区间内已结束且未成功的 release 逐一 fsync missed_reported=true + 写 release_missed 事件；
+       status.missed_release_at=最近一个、missed_releases 列全部；合并 1 条 strong 提醒；0 次补刷；按最后 r.end 重锚普通节奏
+```
+
+---
+
+## 17. 可观测性与日志事件
+
+- `events.jsonl` 事件类型（每条含 `at`, `mono`, `run_id`, `type`, `data`，经 Redactor）：
+  `self_check`, `release_state_loaded`, `resume_detected`, `first_screen`, `login_step`, `terms_step`,
+  `manual_wait_start/end`, `ready_check`, `refresh`（`kind=regular|warmup|release|late_recovered|select_post`，含 `post`, `release_at`, `result`, `persisted_state`）,
+  `release_missed`（每个错过窗口一条）, `route_recorded`, `route_calibrated`, `route_unverified`, `route_mismatch`,
+  `inspect_kind`, `open_confirmation`, `screening_skip`（`skipped_days`）, `hit`, `intent_written/cleared`,
+  `submit_clicked`, `submit_preclick_safe`, `verify_result`, `egress_sample/verdict`, `sleep_detected`,
+  `budget_state`, `night_enter/exit`, `clock_anchor/clock_uncertain`, `pause/resume`,
+  `switch_deferred_for_interval`, `post_switch_interval_blocked`, `window_action_outcome_uncertain`,
+  `alerts_deferred/flush`, `stop`, `done`。
+- 日志级别：INFO 正常状态变化；WARNING 降级（国家不符、时钟偏移 >2s、`clock_uncertain`、断言降级、`switch_deferred_for_interval`、`route_unverified`）；ERROR 熔断（含持久化状态 I/O 错误、`window_action_outcome_uncertain`、`release_state_corrupt` 自检失败）。
+
+---
+
+## 18. 模块移植/改造对照（与需求 §13 对应）
+
+| V3 模块 | meiqian 对应 | 方式 | 改造点/证据 |
+| --- | --- | --- | --- |
+| `relay.py` | `V2/verify_browser_wall/relay.py` | 复制+改造 | 保留转发/认证/stop/lease；新增单调时钟 `set_lease`、统一 `RLock`+`Condition(lock)`、总是启动且在锁内 wait 的 `_expire`、`alive()`；**V3 源码删除 `set_upstream`（定义与调用均不允许，静态测试断言源码不含该标识符）** |
+| `proxy.py` | `browser_session.py:read_proxy_config`、`scripts/local/check_iproyal.py:48-50` | 改造 | 新增 `PROXY_PASS_MODE=base|assembled`、IPRoyal 内存拼接、`session=per_run|fixed`、lifetime/max_session 推导校验、静态/动态网关校验沿用；秘密对象 repr 隐藏 |
+| `egress.py` | `egress_health.py`、`browser_session.py:lookup_egress` | 改造 | 保留 60s/85s；新增 `probe_egress` 返回 IP/国家/Date/耗时、启动两次采样 ≥1s/≤10s、不可变 `EgressSnapshot`、mismatch/stale/lease 到期直接 `relay.stop()`、Date 供时钟锚定 |
+| `clock.py` | 无 | 新增 | 单调时钟 + 不可变锚点；低 uncertainty 过滤；`now_lower/now_upper` 保守边界；15 分钟复测；sntp 兜底 |
+| `browser.py` | `browser_session.open_chrome`、`step2/browser_session.owned_browser` | 改造 | 新增 Relay 代理接线（booking 主链原未接）、可见 Chrome、`--usvisa-v3`、profile_mode、SingletonLock、白名单守卫、`Page.get`/`wait_after_action` 新文档身份校验（nonce+timeOrigin+URL）、`Page.real_click` 真实 CDP 点击、多参 `run_js`、`PageGuard` |
+| `gates.py` | `V2/verify_browser_wall/site_check.py` | 复制+扩展 | 复用 `PAGE_SNAPSHOT/classify_page`；挑战文案改人工语义；增加 1015/1020 等阻断预判；不自动点击 |
+| `login.js`/`login.py` | `b2c.py`（`login/handle_login_kba/_match_kba_answer/handle_terms/_login_kba_present/_CAPTCHA_JS`）、`V2/step2/portal.js`、`b2c.authenticated_app_page` | 重写（字段级参考） | **剥离** `_captcha_solver`/`_fill_login_captcha`/`solve_image`/`_challenge_guard`/`ensure_passed`/`NET_HEAL`；删除单答案兜底与 KBA 3 轮重试；`home` 用认证正信号；`login_landing` 导回 SignIn；`prefilled` 仅布尔、冲突 `mismatch` 不覆盖；OTP 识别；人工门；登录掉线单次重试（预填一致保留同值点击）；**`login.js` 仅只读 `inspect_terms`/动作无长等待，条款由 Python `TermsState`+`Page.real_click` 分步驱动（每次 JS/点击≤5s，45s/60s 总时限 Python 侧），无 `submit_terms`**；测试来源守卫仅 `test_origin===origin && hostname==="127.0.0.1"` 放行（生产 payload 永不设置） |
+| `calendar.js` | `V2/booking/calendar.js` | 复制+扩展 | 保留确认解析/团体/容量/full 语义/时段/提交前 change 检查；保留 HTTPS+官网 host 守卫，额外仅当 `rule.test_origin === location.origin && location.hostname === "127.0.0.1"` 放行测试台；扩展：`rule.post_en` 兼容、多领馆 `select_post` 参数、确认页返回规范化 `post`/`members`/`route`（generic 仅在 `route_verified=true` 回填 `rule.route`）、`appointment_status`（四状态；`no_appointment` 需 P-4 正面模板校准；返回 `link_selector` 稳定 selector）、`open_confirmation(pick.selector)` 点击与统一正则回退、高亮/提示条注入与清理、`applyHighlight` 幂等；无网络 fetch/XHR |
+| `filter.py`/`route.py`/`releases.py` | `V2/booking/rules.py`、`release.py` | 复制+扩展 | Rule 增加 `post_en`/`post_aliases`/`highlight`；`RouteTracker` 在所有日历/空/确认样本固化/校验 `route_state` 并持久化（`auto` 永不算已核实）；筛选状态机 `skipped_days` 与 worker 一致；黑名单/改签上限/配置化窗口/夜间校验；`releases_between` 覆盖模块 |
+| `scheduler.py`/`budget.py` | `V2/booking/worker.py` 等待/刷新逻辑（`worker.py:370-391`） | 重写（结构参考） | 就位检查、T-15/T-5 固定落地、多领馆切换/轮转/间隔约束、夜间、恢复判定 `late_recovered`/`missed_releases`、**窗口级 `state/release_state.json` 原子持久化（发起导航前 fsync attempted/used）**、fresh start 与恢复分离、多窗口 missed、窗口内绝不切换 post、普通刷新锚点与暂停冻结、预算窗口并集+硬上限、`stop_now` 保留意图 |
+| `booker.py` | `V2/booking/worker.py:submit/update/process` | 改造 | 5 秒预算/60 秒起点、意图 fsync、`PRE_CLICK_SAFE_KINDS` 含 `access`/`payment_gate` 且分派 gates/暂停、未知返回保留意图、确认字段规范化核对、严格 route 成功条件（`auto`/未核实绝不成功）、恢复检查（P-4 正面模板 + `open_confirmation(selector)`）、既有预约核对、`state.json` 副本 |
+| `reschedule.py` | 无（`V2/Step-OFC` 为本地 mock，**不可复用**） | 新增 | P-2 门槛+adapter 观察字段、双源全字段比较、`verify_current -> VerifyResult(ok,navigated)` 非破坏契约、提交前再核对+导航后重选确认、统一结果评估表、旧 reference 消失最高告警、支持双领馆条件检查 |
+| `alerts.py` | `manual_verification.py:notify` | 改造 | 复用 osascript 通知+声音；重复/回车/上限20/夜间静默+延迟汇总/级别/致命事件区分；多 missed 合并一条汇总 |
+| `manual.py` | `manual_verification.py:bring_to_front/request` | 改造 | 置前复用；恢复检测；剩余时间消息；主循环非阻塞状态 |
+| `status.py`/`state.py` | `verify_browser_wall/status_file.py` | 改造 | 复用 `write_json_atomic` 并增加 fsync/目录 fsync；`state.json` 持久状态含 `route_state`；新增 `state/release_state.json`（0600、原子+fsync、30/40 窗口清理、损坏自检失败）；`single_writer` flock 移植为 `locks.py`；status 心跳无 fsync |
+| `power.py` / `redact.py` / `sleep detect` / `highlight` | 无 | 新增 | 防休眠启动+存活+`pmset` 断言+60s 复检；睡眠唤醒检测；脱敏器；高亮 |
+| 凭据读取 | `scripts/executor/common/proxy_health.py:load_env` | 复制 | KEY=VALUE 解析 + 权限校验 |
+
+---
+
+## 19. 测试方案与验收映射（可离线，修 TD1-11/TD1-30/TD2-06/TD2-07/TD2-19）
+
+### 19.1 测试层次
+
+1. **纯单元/Fake 层（`usvisa_v3/tests/fakes.py`）**：
+   - `FakePage`：脚本化 `run_js_raw`/`inspect_calendar`/`login_action`/`real_click` 记录调用并按预设返回 JSON/None/抛异常；`get` 按预设返回 `NavResult`/`PageNetworkError`；**支持文档身份模拟**（每文档 `nonce`/`timeOrigin`/`url`，可设“旧文档仍可读但新文档未提交”场景，供 TD2-01 测试）；记录动作序列与窗口时间戳（断言窗口内无 `select_post`/`open_calendar`/多余导航）。
+   - `FakeClock`：可推进 `now/mono/now_lower/now_upper`；`FakeRelay`：记录 `stop/set_lease/alive`；`FakeEgressProbe`：按序返回样本（成功/超时/IP 变化/不同 RTT 与 Date）；`FakeInput`；`FakeAlertSink`（含夜间延迟队列）；`FakeChromeLauncher`；`FakeProcesses`；`FakeRescheduleAdapter`（脚本化 `verify_current` 返回 `VerifyResult(ok, navigated)`/`submit`/`old_state`）；`FakeP4Templates`（有/无校准模板）。
+   - `ReleaseStateStore` 使用临时目录真实原子写测试：fsync 置位顺序、跨实例读取、权限 600、损坏/版本非法自检失败；`FakePage`/`FakeClock` 模拟同一窗口内重启/崩溃（重新实例化调度器读取同一 `release_state.json`）。
+2. **真实 JS 执行层（离线 mock 站点，修 TD1-11/TD2-06/TD2-07）**：
+   - **来源方案（方案 A，已落盘）**：`calendar.js`/`login.js` 保留生产守卫（仅 `https:` 且 host ∈ `{www.usvisascheduling.com, usvisascheduling.com}`；login 另加 `atlasauth.b2clogin.com`），并额外仅当 `rule.test_origin === location.origin && location.hostname === "127.0.0.1"` 时放行 loopback；**生产 `Rule.calendar_payload()`/`login_action` payload 永不产出 `test_origin` 键**（静态测试断言），只有 `tests/js_harness.py` 构造测试 payload 时注入当前 mock origin。
+   - `usvisa_v3/tests/fixtures/pages/`：与官网 DOM 结构一致的静态 HTML（含 jQuery-UI 风格日历：`td[data-year][data-month]`、`aria-label` 日期、`select` 时段、radios、`tbody` 名额列、`fieldset[aria-label]` 时段分组、`按钮 Submit/提交`；领馆 `select` 中文/英文/中英混合选项；团体成员表；`empty` 文案；`date_only` 表单；确认页 generic/interview/waiver/取消/缺字段；条款页 `#terms-conditions-confirmation/#confidentiality-agreement/#submit-agreement`；KBA 表单 `p[id^=kbq]`/`#kba{n}_response/#continue`；登录表单 `#signInName/#password/#continue`；captcha/OTP/CF 挑战占位页；公开首页 vs 已认证首页（signout/applicant_details 链接）；**portal_templates 校准样本**：已校准空状态页（新预约入口/无预约文案）、未校准空状态页、已有预约但确认入口改为 "Appointment Details"/折叠菜单/未知组件/iframe、`Print Confirmation`/`Confirmation Letter`/href `/confirmation` 链接页、generic 日历/确认页）。mock 路由含 `/zh-CN/SignIn`、`/zh-CN/`、`/zh-CN/schedule/`、`/zh-CN/TermsAndConditions`。
+   - `tests/js_harness.py`：在 `127.0.0.1` 临时静态 HTTP 服务器（仅 loopback）上用本机 Chrome（独立临时 `--user-data-dir`，参数 `--host-resolver-rules="MAP * 127.0.0.1, EXCLUDE localhost"` 阻止外网解析；不启用代理/不产生任何官网请求）加载页面，通过 DrissionPage 执行**真实 `usvisa_v3/calendar.js` / `login.js`** 源码，传递真实 3 参/2 参；`test_js_harness_origin_guard` 在 mock 来源真实执行 `calendar.js` 至少一个 `inspect` 得到 `{kind:"calendar"}`（非 `access`），并断言生产 payload 无 `test_origin`。覆盖：
+     - `calendar.js`：中/英/混合领馆 `isPost` 与 `select_post`（行动后模拟页面重载）、名额列有/无、名额不足排除（含全不足→`full`→跳日、部分不足仍用合格时段）、`date_only`、`empty`、`wrong_group`、`post_missing`、`staleTimes`、`choose_day`/`choose_time`/`submit` 点击前 `changed`/`access`/`payment_gate` 返回在 click 之前、点击后 `clicked`、确认页 generic/interview/waiver 及英文领馆选项返回 `post`/`members`/`route`（generic 仅在 `route_verified=true` 回填 `rule.route`）、取消/字段缺失/空 route + `route_verified=false` → `unverified_confirmation`、`route_mismatch`、`appointment_status` 四状态与五城英文映射（含正面空状态、未校准空状态、未知模板/iframe/busy、`link_selector` 稳定 selector）、`open_confirmation(pick.selector)` 与统一正则回退、高亮 class/banner 重渲染重贴与 `pointer-events:none`、提交/字段解析排除 banner 节点。
+     - `login.js`：`prefilled` 布尔、`fill_credentials` 不覆盖 `mismatch`/延迟 captcha 不点击、`submit_kba` 填答/mismatch/题数变化、`inspect_terms` 只读且**单次调用≤5s、内部无 45/60 秒等待循环**、captcha/OTP/CF 识别、`home` 认证正信号 vs 公开 `login_landing`、`error_kind` 分类；条款流程在真实 JS 层用真实 Chrome CDP `Input.dispatchMouseEvent`（`Page.real_click`）驱动勾选/提交，按钮延迟可用/60s 不离页用加速时钟 + 真实 `TermsState` 状态机验证（每 tick JS 调用≤5s），挑战→MANUAL_WAIT。
+   - 若环境暂未安装 Chrome，可由 `tests/js_harness.py --require-browser` 在 CI/本机执行；纯单测仍全部可跑（JS 层标记为必过项，不可用 fixture 替代验收 #16/#17/#18，见 §19.2）。
+3. **本机无网络集成层（`tests/integration_local/`，修 TD1-30）**：
+   - 真实启动 `caffeinate -dimsu -w <测试pid>`，断言进程存活并解析 `pmset -g assertions` 含 caffeinate 断言（若 `pmset` 不可用则 skip 并记录）；
+   - `ChromiumOptions.set_proxy` 参数快照断言生成了 `--proxy-server=http://127.0.0.1:<port>` 及 V3 参数；
+   - 真实双进程 flock 单实例测试、`SingletonLock` 构造清理测试；
+   - 临时工作根验证 `state/release_state.json` 原子写/0600/损坏自检 `release_state_corrupt` 退出 1（不打开浏览器）；
+   - 不访问任何真实官网/代理，不使用家宽/代理外网。
+4. 人工验收记录模板：`docs/manual-verification-log.md`（登录门槛、出口变化、已有预约、人工验证跨窗口、夜间、残留 Chrome、双领馆窗口内不切换、generic 路线/P-4 校准、release_state 重启、条款 Python 状态机各一条）。
+
+### 19.2 验收标准 → 测试映射（对应需求 §14 的 28 条）
+
+| # | 验收点 | 覆盖测试 |
+| --- | --- | --- |
+| 1 | 代理不通/两次采样不一致/>10s/预期IP不符 → 不开浏览器退出 | `test_egress_startup_*`（FakeEgressProbe + FakeChromeLauncher 未启动断言） |
+| 2 | 首屏 challenge/blocked/network_error/超时 分支（新文档未提交不读旧 DOM） | `test_first_screen_matrix`（含 site_error/unobserved/timeout 归失败；1015 → blocked；`new_document_not_observed`） |
+| 3 | 可见 Chrome 经 Relay、initial_egress_ip、60s 采样、85s 过期/IP 变化/lease 到期 → relay.stop | `test_browser_proxy_wiring`（含真实 ChromiumOptions 快照）、`test_egress_monitor_60_85`、`test_egress_mismatch_stops_relay`、`test_relay_worker_holds_lock_alive`、`test_relay_set_lease_monotonic`、`test_relay_set_lease_extends`、`test_relay_expire_stops_and_alive_false`、`test_relay_track_rejects_after_expire` |
+| 4 | 预算到期立即停/窗口相交延期（多领馆并集）/硬上限/不换 session/stop 保留意图 | `test_budget_matrix`、`test_budget_extension_any_post`、`test_stop_now_keeps_intent` |
+| 5 | 时钟 >2s 提示不阻断/无法估算退出/等待不受墙钟跳变/慢样本不抢跑/防休眠断言 | `test_clock_*`（含 `test_clock_slow_sample_not_reanchor`、`test_release_no_early_fire_under_uncertainty`）、`test_power_fake`、`test_caffeinate_real`（本机无网） |
+| 6 | 无验证无 OTP 自动登录到日历；公开首页不被误判已登录；条款 Python 状态机自动完成（单次 JS≤5s）；掉线重试 1 次 | `test_login_happy_path`、`test_login_landing_not_authenticated`、`test_terms_python_state_machine_sets_enabled_after_45s`（断言每次 JS 调用≤5s）、`test_terms_timeout_60s_pauses`、`test_terms_real_click_challenge_manual`、`test_terms_inspect_real_js`、`test_login_lost_retry_once`、`test_login_lost_with_otp_pauses` |
+| 7 | CF/atlasCaptcha/OTP → 人工门置前+通知，完成后继续不重放 | `test_manual_gate_cf/captcha/otp`、`test_captcha_no_autofill` |
+| 8 | KBA 规范化/精确优先/双向包含/多命中未命中暂停/同值不兜底/不覆盖已有 | `test_match_kba_answer_*`、`test_kba_flow_*`、`test_kba_no_single_answer_fallback`（真实 JS mismatch 层） |
+| 9 | 静态红线：无自动打码/过 CF/换 IP/`set_upstream`；生产 payload 无 `test_origin`；`login.js` 无 `submit_terms`/长等待 | `test_static_forbidden_identifiers`（扫描 `usvisa_v3/**`（不含 tests）：`_captcha_solver/solve_image/_fill_login_captcha/ensure_passed/_challenge_guard/CAPTCHA_SOLVER/NET_HEAL/turnstilePatch/set_upstream` 均不得出现，含定义与调用）、`test_static_production_payload_has_no_test_origin`、`test_static_login_js_terms_no_long_wait`、`test_js_harness_origin_guard` |
+| 10 | 登录掉线单次重试（预填为空/一致保留同值；不一致不覆盖）；验证/冲突/错误不重试 | `test_login_lost_retry_once`、`test_login_lost_retry_prefilled_same`、`test_login_lost_prefilled_conflict_pauses`、`test_login_lost_with_otp_pauses`、`test_login_credential_mismatch_no_overwrite` |
+| 11 | 就位检查 T-15 或启动发现未就绪提前人工并提示剩余时间 | `test_ready_check_triggers_manual_at_t15`、`test_ready_manual_message_has_remaining_time` |
+| 12 | 预热 1 次/放号 1 次（`now_lb` 不提前）/attempted 先 fsync/成功 release_ok 进入 fast_read/失败不重试/T+30s 后 5min±抖动/避让/only_window/快读不导航 | `test_scheduler_exact_refreshes`、`test_warmup_attempted_persisted_before_nav`、`test_release_refresh_success_sets_ok_and_enters_fast_read`、`test_release_refresh_failure_no_retry`、`test_regular_anchor_window_end`、`test_warmup_defer_margin`、`test_fast_read_no_navigation`、`test_only_in_release_window` |
+| 13 | 夜间无刷新无提示音、Relay+60s 采样运行、夜间放号校验边界拒绝、夜后就位检查、致命事件不 deferred | `test_night_rest_behavior`、`test_night_release_validation_boundaries`（07:05 通过、07:00/06:55/23:00/22:30 拒绝、22:55 通过）、`test_night_summary_at_0700`、`test_night_fatal_exit_silent` |
+| 14 | 恢复跨放号：fresh start 不记 late_recovered；窗口内恢复恰好 1 次；成功/失败持久化；重启不二次；多窗口 missed 不补刷；暂停轮询冻结 | `test_pause_across_release_late_recovered_once`、`test_late_recovered_after_release_refresh_inprocess_manual`、`test_late_recovered_failure_single_pause_no_second`、`test_late_recovered_failure_restart_no_second_nav`、`test_release_refresh_failure_restart_stays_paused`、`test_restart_from_pause_release_ok_fast_read_no_nav`、`test_crash_after_attempted_restart_no_second_nav`、`test_fresh_start_in_window_not_late_recovered`、`test_restart_from_pause_uses_recovery`、`test_missed_release_no_catchup`、`test_pause_spans_multiple_releases_missed_events`、`test_pause_freezes_regular_cadence` |
+| 15 | 最早日期+最早时段选中提交/route 已核实门槛/意图先 fsync 落盘/确认成功停机 | `test_booking_happy_path`、`test_route_unverified_blocks_submit`、`test_intent_written_before_submit`（调用顺序断言）、`test_highlight_clear_on_abort` |
+| 16 | 范围外/黑名单/时段过滤/多日期跳过/容量不足跳过/无列不判满 | `test_filter_*`、`test_skip_day_pref_only_times`（最早日期只有偏好外时段）、`test_skip_day_capacity_insufficient`（名额不足→跳过）、`test_today_past_times_skipped`（当天已过）、`test_skip_day_then_next_date_hit`（次早命中）、`test_refresh_clears_skipped_days`（刷新清空 skipped）、`test_times_not_mixed_across_days`、`test_calendar_capacity_real_js` |
+| 17 | 成员不符暂停；双领馆门槛（P-3 observations）/T-15 切换落地/轮转/切换间隔约束/窗口内绝不切换/领馆不符暂停 | `test_wrong_group_pause`、`test_probe_p3_modifies_application_rejected`、`test_dual_post_ready_switch`、`test_dual_post_switch_interval_constraint`、`test_dual_post_schedule`、`test_dual_post_no_switch_in_window`、`test_late_recovered_no_select_post_in_window_pauses_on_post_mismatch`、`test_late_recovered_single_page_get_when_post_matches` |
+| 18 | 高亮/提示条存在/pointer-events:none/重渲染重贴/不干扰提交/暂停清"正在提交" | `test_highlight_real_js`、`test_highlight_reattach`、`test_highlight_does_not_break_submit`、`test_highlight_banner_excluded_from_fields` |
+| 19 | `unverified_confirmation` → 暂停不判成功；`"auto"`/未核实 route 绝不成功；路线固化与校准 | `test_unverified_confirmation_pauses`、`test_route_auto_never_matches_confirmation`、`test_generic_confirmation_requires_verified_route`、`test_route_mismatch_confirmation_pauses`、`test_route_record_first_calendar_sample_persists`、`test_route_p4_generic_calibration` |
+| 20 | 网络错误单次暂停/Access Denied 不刷新/60s 无法识别暂停+证据/Page.get 旧 DOM 与同 URL 重载等待新文档 | `test_network_error_single_pause`、`test_page_get_waits_loading`、`test_page_get_ignores_stale_document`、`test_page_get_same_url_reload_waits_new_document`、`test_page_get_signin_does_not_accept_old_landing`、`test_wait_after_select_post_waits_reload`、`test_blocked_no_refresh`、`test_unrecognized_watchdog_60s` |
+| 21 | 提交超时停点只读 ≤60s（起点 submit 调用前）/不明暂停/未知返回保留意图/预点击 access·payment_gate 不白等/无重复提交 | `test_submit_timeout_verify_only`、`test_submit_unknown_return_keeps_intent`、`test_submit_access_preclick_gates_no_verify_wait`、`test_submit_payment_gate_preclick_pauses`、`test_submit_preclick_safe_clears_intent`、`test_no_double_submit_invariant` |
+| 22 | 强杀重启：选后未写意图重选不点提交；有意图只读核对/仍不明暂停；Ctrl+C 不丢意图 | `test_crash_before_intent`、`test_crash_with_intent_verify`、`test_sigint_keeps_intent` |
+| 23 | 单实例锁/done 退出/残留自有 Chrome 清理/profile 锁 | `test_single_instance_flock`（真实双进程）、`test_done_exits`、`test_lingering_owned_chrome`、`test_profile_singleton_lock` |
+| 24 | 非改签已有预约：匹配记录 done 退出；来源不明暂停不提交不取消；`appointment_status` 正面校准/未知模板不误判 | `test_existing_appointment_matches_done`、`test_existing_appointment_unknown_pauses`、`test_appointment_status_real_js`、`test_appointment_status_calibrated_empty_state`、`test_appointment_status_uncalibrated_indeterminate`、`test_appointment_status_unknown_template_indeterminate`、`test_appointment_status_unknown_container_or_iframe_indeterminate`、`test_recover_indeterminate_pauses_no_watch`、`test_open_confirmation_selector_uses_link_selector`、`test_has_confirmation_link_unified_regex` |
+| 25 | P-2 门槛拒绝 + 配置布尔无法绕过 + observations.adapter 必填 | `test_probe_gate_reschedule_blocked`、`test_probe_gate_manual_bool_ignored`、`test_probe_p2_adapter_fields_required` |
+| 26 | 改签筛选/提交前再核对全字段/verify_current 非破坏与导航重选/双源全字段/失败不明不重复/成功原子扣减/旧消失新未确认最高告警/双领馆条件 | `test_reschedule_*`（FakeAdapter 全分支 + 统一 `evaluate_reschedule_outcome`）、`test_reschedule_verify_before_intent`、`test_reschedule_verify_current_non_destructive`、`test_reschedule_verify_nav_reselects_before_intent`、`test_reschedule_dual_source_mismatch`、`test_reschedule_recovery_*` |
+| 27 | 脱敏/权限 700·600/清理策略/无页面输入值回显 | `test_redaction_*`、`test_file_permissions`、`test_evidence_cleanup`、`test_login_inspect_no_values` |
+| 28 | 离线回归 + 真实 JS 模拟站（含来源守卫）+ 本机无网集成 + 真实官网人工记录归档 | 上述全部测试；`docs/manual-verification-log.md` 模板各场景记录 |
+
+### 19.3 静态检查
+
+- `test_static_forbidden_identifiers`：断言 `usvisa_v3/**`（不含 `tests/`）不出现 `_captcha_solver`、`solve_image`、`_fill_login_captcha`、`ensure_passed`、`_challenge_guard`、`CAPTCHA_SOLVER`、`NET_HEAL`、`turnstilePatch`、`set_upstream`（定义与调用均不允许，V3 `relay.py` 已删除该方法）；不出现指向 meiqian 的运行期 import。
+- `test_static_production_payload_has_no_test_origin`：生产 `Rule.calendar_payload()`/`login_action` 构造的 payload 不含 `test_origin` 键；`tests/js_harness.py` 是唯一测试注入点；JS 守卫仅 `rule.test_origin === location.origin && location.hostname === "127.0.0.1"` 放行。
+- `test_static_login_js_terms_no_long_wait`：`login.js` 不含 `submit_terms`、不含 45/60 秒等待循环/自旋；条款只提供只读 `inspect_terms`（真实点击由 Python `Page.real_click` 经 CDP 执行），实际 45/60 秒由 Python `TermsState` 计时。
+- `calendar.js` 不含网络 `fetch/XHR`；`login.js` 不含自动提交/验证码点击逻辑；`Page.run_js_raw` 异常信息不拼接参数。
+
+---
+
+## 20. 风险、未决前提与探针接口
+
+1. **P-1**：决定 `profile_mode` 默认；未完成前配置必须显式选择或从 P-1 `recommended_profile_mode` 读取。IPRoyal 过墙率约 1/3 不保证成功率。
+2. **P-2**：`reschedule.py` 的 `ProbeConfiguredAdapter` 依赖 P-2 `observations.adapter` 必填字段（entry/confirmation_detection/old_reference_check/supports_post_switch）；未完成功能不可启用。双领馆+改签要求 `supports_post_switch=true`。
+3. **P-3**：双领馆硬门槛要求 `result=verified` 且 `modifies_application=false`、`group_preserved=true`、`recoverable=true`；若观察到改动申请资料/不可恢复 → 必须放弃双领馆。
+4. **P-4**：校准 `login_gate_hints` 选择器，并新增 `observations.portal_templates`（`no_appointment_positive`/`appointment_markers`/`unknown_containers`/`route_calibration`）。P-4 不是启动硬门槛，但**未校准 `no_appointment_positive` 时 `appointment_status` 永不返回 `no_appointment`**，恢复检查会暂停 `existing_status_unclear`（安全侧，绝不误判无预约而重复约）；未校准 `route_calibration.generic_calendar_route` 时 generic 日历不核实路径，命中前暂停 `route_unverified`；因此完成 P-4 模板/路线校准是正常守候的必要前置（用户人工执行并归档）。
+5. **"至少提前 N 天"口径**：默认按"新日期 ≤ 当前预约日期 − N 个日历日"实现，配置项单一公式入口（`filter.py`），待用户确认后如需改口径只改一处。
+6. **放号时间**：经验值，全部可覆盖；广州两版保留；夜间校验基于所选配置。
+7. **lifetime 下限**：IPRoyal 支持 1~180 分钟，但本工具需 `lifetime-5m` 硬上限与 `max_session_minutes` 有正余量，配置校验要求 `lifetime_minutes ≥ 6`；如用户坚持 <6 分钟，需显式放宽硬上限（未支持，按安全优先拒绝）。
+8. **夜间 8 小时空闲**：sticky session/CF clearance 可能失效，次日就位检查可能人工验证一次；Relay/出口监控全程在线；夜间出口熔断保持进程到 07:00 汇总。
+9. **页面改版**：识别失败有 60 秒看门狗 + 暂停留证；不自动猜测新控件。
+10. **时钟**：HTTP `Date` 秒级精度 + RTT 补偿；仅接受低 uncertainty 样本；触发用可靠下界（最多晚 1.5s，绝不提前）；sntp 兜底失败则自检退出。
+11. **预算扩展边界**：扩展只允许到 `min(r.end, hard_cap)`（多领馆取最小 `r.end`）；扩展期间跨窗口结束直接停机并保留意图。
+12. **睡眠唤醒**：`caffeinate` 不防合盖；睡眠唤醒检测会强制 `relay.stop()` 并暂停，需人工重启。
+13. **`release_state.json` 持久化**：文件损坏/版本不符 → 启动自检失败退出 1（不打开浏览器，避免丢失“已尝试”信息）；磁盘写失败按 `release_state_io_error` 暂停不导航；磁盘异常需人工检查后重启。
+14. **页面改版/确认入口变化**：`appointment_status` 依赖 P-4 正面模板；未校准或遇到未知容器一律 `indeterminate` 并暂停 `existing_status_unclear`，由用户人工确认官网既有预约并补做 P-4 校准，程序不猜测。
+15. **generic 路线**：首次日历标题为 generic 且无 P-4 路线校准时不能完成提交/成功核对；需人工在 P-4 记录 `generic_calendar_route`/`generic_confirmation_route` 或确认显式路线日历。
+
+---
+
+## 21. 实现顺序（建议里程碑）
+
+1. **基础骨架**：`paths/config/probes/redact/evidence/state/status/clock/locks/power` + 单测（含配置校验全项、P-3 观察字段、P-4 portal_templates/route 字段、时钟慢样本、caffeinate 本机无网测试、`release_state.json` 原子写/损坏测试）。
+2. **代理链路**：`proxy/relay/egress/browser/gates` + `Page.get`/`wait_after_action` 新文档身份校验 + `Page.real_click` + 不可变快照 + 出口/租约锁测试 + 首屏分类矩阵。
+3. **登录**：`login.js/login.py/manual/alerts/input_port` + 真实 JS mock 站点（含 `test_origin` 来源守卫）登录/KBA/OTP/公开首页测试 + Python 条款 `TermsState`+`real_click` 测试 + 静态红线。
+4. **日历与守候**：`calendar.js` 移植与扩展（含 `appointment_status` P-4 校准、确认 `post`/`route`、`open_confirmation(selector)`、高亮）、`route.py` RouteTracker、`filter` 多日期状态机、`releases/scheduler/budget`（release_state 持久化、fresh/resume 区分、多 missed）+ FakeClock 全时序/重启测试 + 真实 JS 日历测试。
+5. **提交与恢复**：`booker`（5s/60s、意图、route 严格校验、`PRE_CLICK_SAFE_KINDS` 含 access/payment_gate、恢复检查 P-4 正模板+selector、既有预约核对）、崩溃恢复测试、`state.json` 副本与 fsync 边界测试。
+6. **改签**：`reschedule.py` + `ProbeConfiguredAdapter` + `VerifyResult` 非破坏/重选 + 统一结果评估 + FakeAdapter 测试（含恢复路径与最高告警）；真实适配器等 P-2。
+7. **收尾与人工验证**：`main_loop` 全状态串联、夜间延迟汇总、睡眠检测、文件权限/清理、`docs/manual-verification-log.md` 模板（含 V3 双领馆/route/P-4/release_state/条款验收项）与人工低频验收清单。
+
+---
+
+*本文为技术方案 V3（按 Round 2 对抗评审修订，待 Round 3 复审）；所有对真实官网/代理的行为仅由用户按 §15/§19 探针与人工验收执行，程序与测试均不得自动访问真实站点。*

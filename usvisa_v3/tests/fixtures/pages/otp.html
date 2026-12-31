@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>Verification</title>
+<style>
+body{font-family:sans-serif;margin:16px}
+.hidden{display:none!important}
+</style>
+
+</head>
+<body>
+
+<main>
+<h1>Verification</h1>
+<p>We've sent a code to your email</p>
+<form>
+<input id="email_ver_input" name="email_ver_input" type="text">
+<button id="continue" type="submit">Continue</button>
+</form>
+</main>
+<script>
+(function(){
+  window.__continueClicks = 0;
+  var btn = document.getElementById('continue');
+  if (btn) btn.addEventListener('click', function(e){ e.preventDefault(); window.__continueClicks += 1; });
+})();
+</script>
+
+</body>
+</html>

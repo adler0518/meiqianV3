@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>Schedule an Interview</title>
+<style>
+body{font-family:sans-serif;margin:16px}
+.hidden{display:none!important}
+</style>
+
+</head>
+<body>
+
+<main>
+<h1>Schedule an Interview</h1>
+<div class="members"><h3>Group Members</h3><ul><li>TEST USER</li></ul></div>
+<div class="schedule-panel">
+<select id="post" name="post"><option value="bj" selected>BEIJING</option><option value="sh">SHANGHAI</option></select>
+<h2>Calendar</h2>
+<table><tbody><tr>
+<td data-year="2027" data-month="0"><a href="#" class="day-link" aria-label="2027-01-12" aria-pressed="true">12</a></td>
+</tr></tbody></table>
+<fieldset data-day="2027-01-12" aria-label="2027-01-12"><legend>Appointment Time</legend>
+<label><input type="radio" name="slot" value="08:45">08:45</label>
+<label><input type="radio" name="slot" value="09:00">09:00</label>
+</fieldset>
+<button type="button" data-submit>Submit</button>
+</div>
+</main>
+<script>
+(function(){
+  const links = Array.from(document.querySelectorAll('a.day-link'));
+  function pickDay(day){
+    links.forEach(a => a.setAttribute('aria-pressed', a.getAttribute('aria-label') === day ? 'true' : 'false'));
+    document.querySelectorAll('fieldset[data-day]').forEach(fs => { fs.hidden = fs.getAttribute('data-day') !== day; });
+  }
+  links.forEach(a => a.addEventListener('click', function(e){
+    e.preventDefault();
+    pickDay(a.getAttribute('aria-label'));
+    window.__dayClicks = (window.__dayClicks || 0) + 1;
+    window.__pickedDay = a.getAttribute('aria-label');
+  }));
+  const submit = document.querySelector('button[data-submit]');
+  if (submit) submit.addEventListener('click', function(e){
+    e.preventDefault();
+    window.__submitClicks = (window.__submitClicks || 0) + 1;
+    const checked = document.querySelector('fieldset[data-day]:not([hidden]) input[type=radio]:checked');
+    const active = document.querySelector('a.day-link[aria-pressed="true"]');
+    window.__submitted = {day: active ? active.getAttribute('aria-label') : '', time: checked ? checked.value : ''};
+  });
+  const post = document.getElementById('post');
+  if (post) post.addEventListener('change', function(){
+    window.__postChanged = (window.__postChanged || 0) + 1;
+    window.__postValue = post.value;
+  });
+})();
+</script>
+
+</body>
+</html>
