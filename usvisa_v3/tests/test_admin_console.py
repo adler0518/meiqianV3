@@ -135,9 +135,10 @@ class RealStoreTests(unittest.TestCase):
                 self.assertEqual(order["password"], PASSWORD)
                 self.assertTrue(order["has_password"])
                 self.assertTrue(order["proxy_configured"])
-                self.assertEqual(order["member_count"], 1)
-                self.assertFalse(order["member_ready"])
-                self.assertIn("成员英文姓名", order["required_missing"])
+                self.assertEqual(order["member_count"], 0)
+                self.assertTrue(order["member_ready"])
+                self.assertNotIn("成员英文姓名", order["required_missing"])
+                self.assertEqual(order["required_missing"], [])
                 self.assertEqual(order["status"], "idle")
                 self.assertEqual(order["status_label"], "未开始")
                 self.assertEqual(order["answer_set_count"], 3)
@@ -165,8 +166,9 @@ class RealStoreTests(unittest.TestCase):
                 store = ac.RealAdminStore(master)
                 order = store.snapshot()[0]
                 missing = set(order["required_missing"])
-                for label in ("账号用户名", "登录密码", "安全问题答案", "目标领馆", "成员英文姓名", "profile_mode", "代理凭据"):
+                for label in ("账号用户名", "登录密码", "安全问题答案", "目标领馆", "profile_mode", "代理凭据"):
                     self.assertIn(label, missing)
+                self.assertNotIn("成员英文姓名", missing)
                 html = ac.ADMIN_HTML
                 for token in ("待填写（必填）", "带 * 号", "star.className = 'req'", "保存资料"):
                     self.assertIn(token, html, token)
@@ -274,11 +276,14 @@ class RealStoreTests(unittest.TestCase):
             tmp_path = Path(tmp)
             with _instance(tmp_path) as (master, config_path, _secrets):
                 store = ac.RealAdminStore(master, popen_factory=_fake_popen)
+                # Empty members is optional and should allow starting directly
                 ok, error, code = store.start_worker("gj_shanghai", immediate=True)
-                self.assertFalse(ok)
-                self.assertEqual(code, 400)
-                self.assertIn("成员英文姓名", error)
-                self.assertEqual(spawned, [])
+                self.assertTrue(ok, error)
+                self.assertEqual(code, 200)
+                self.assertEqual(len(spawned), 1)
+                ok, error, code = store.stop_worker("gj_shanghai")
+                self.assertTrue(ok, error)
+                spawned.clear()
 
                 ok, error, code = store.update_profile("gj_shanghai", {
                     "members": [{"surname_en": "ZHANG", "given_name_en": "SAN"}],

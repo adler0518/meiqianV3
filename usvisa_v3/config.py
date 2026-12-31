@@ -248,8 +248,10 @@ def load_config(config_path, secrets_path, workdir, instance_id: str = "default"
             raise ConfigError("P-3 未证明双领馆安全切换为整页新文档重载，必须放弃双领馆或补做探针")
 
     members_raw = raw.get("members")
-    if not isinstance(members_raw, list) or not members_raw:
-        raise ConfigError("members 至少 1 人")
+    if members_raw is None:
+        members_raw = []
+    if not isinstance(members_raw, list):
+        raise ConfigError("members 需为列表")
     members = []
     names = []
     for member in members_raw:
@@ -257,9 +259,18 @@ def load_config(config_path, secrets_path, workdir, instance_id: str = "default"
             raise ConfigError("members 条目格式非法")
         surname = member.get("surname_en")
         given = member.get("given_name_en")
-        if not isinstance(surname, str) or not surname.strip() or not isinstance(given, str) or not given.strip():
-            raise ConfigError("members 的 surname_en/given_name_en 不能为空")
-        clean = {"surname_en": surname.strip(), "given_name_en": given.strip()}
+        if surname is None:
+            surname = ""
+        if given is None:
+            given = ""
+        if not isinstance(surname, str) or not isinstance(given, str):
+            raise ConfigError("members 的 surname_en/given_name_en 必须为字符串")
+        s_clean, g_clean = surname.strip(), given.strip()
+        if not s_clean and not g_clean:
+            continue
+        if not s_clean or not g_clean:
+            raise ConfigError("members 的 surname_en/given_name_en 需同时填写")
+        clean = {"surname_en": s_clean, "given_name_en": g_clean}
         members.append(clean)
         names.append(normalize_member_name(clean))
     if len(set(names)) != len(names):

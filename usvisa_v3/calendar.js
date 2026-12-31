@@ -181,10 +181,13 @@ function parseConfirmation({forStatus = false} = {}) {
   const counts = fields(/^(申请人数量|申请人数|Number of Applicants)$/i);
   const posts = fields(/^(领馆|Consular Post|Post)$/i);
   const refs = fields(/^(确认号|预约确认编号|Confirmation Number|Appointment Confirmation Number)$/i);
-  if (!names.length || !sameList(names, (rule.names || []).map(norm)) || new Set(names).size !== names.length)
-    return {kind: "unverified_confirmation", detail: "members"};
-  if (!counts.every(n => /^\d+$/.test(n) && Number(n) === names.length))
-    return {kind: "unverified_confirmation", detail: "counts"};
+  const expectedNames = (rule.names || []).map(norm).filter(Boolean);
+  if (expectedNames.length) {
+    if (!names.length || !sameList(names, expectedNames) || new Set(names).size !== names.length)
+      return {kind: "unverified_confirmation", detail: "members"};
+    if (!counts.every(n => /^\d+$/.test(n) && Number(n) === names.length))
+      return {kind: "unverified_confirmation", detail: "counts"};
+  }
   if (!status.length || !status.every(s => successStatusRe.test(s)))
     return {kind: "unverified_confirmation", detail: "status"};
   if (!posts.length) return {kind: "unverified_confirmation", detail: "post_missing"};
@@ -245,7 +248,8 @@ let group = header;
 while (group && group !== document.body && clean(group.innerText) === clean(header.innerText)) group = group.parentElement;
 const groupLines = group && !String(group.innerText || "").includes("Calendar") && group !== document.body ? String(group.innerText || "") : "";
 const people = groupLines.split(/\n+/).map(norm).filter(x => x && !/^(团体成员|GROUP MEMBERS)$/.test(x));
-if (people.length && !sameList(people, (rule.names || []).map(norm))) return {kind: "wrong_group"};
+const expectedPeople = (rule.names || []).map(norm).filter(Boolean);
+if (expectedPeople.length && people.length && !sameList(people, expectedPeople)) return {kind: "wrong_group"};
 
 const posts = all("select").filter(el => shown(el) && [...el.options].some(option => listCanonical(option.text)));
 let samplePost = "";

@@ -208,10 +208,11 @@ class Booker:
             return "mismatch", "time_slot"
         sample_members = _norm_members(sample.get("members"))
         rule_members = _norm_members(rule.names)
-        if not sample_members:
-            return "unverified", "members_missing"
-        if sorted(sample_members) != sorted(rule_members):
-            return "mismatch", "members"
+        if rule_members:
+            if not sample_members:
+                return "unverified", "members_missing"
+            if sorted(sample_members) != sorted(rule_members):
+                return "mismatch", "members"
         ref = str(sample.get("reference") or "")
         if not ref:
             return "unverified", "reference_missing"
@@ -1362,7 +1363,7 @@ def _fields_match(conf: dict, expected: dict, rule, *, require_reference: bool =
         return False, "reference"
     sample_members = _norm_members(conf.get("members"))
     expected_members = _norm_members(expected.get("members") if expected.get("members") is not None else rule.names)
-    if not sample_members or sorted(sample_members) != sorted(expected_members):
+    if expected_members and (not sample_members or sorted(sample_members) != sorted(expected_members)):
         return False, "members"
     return True, ""
 

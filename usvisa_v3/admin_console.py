@@ -277,9 +277,13 @@ class RealAdminStore:
         for member in raw_members:
             if not isinstance(member, dict):
                 continue
+            surname = str(member.get("surname_en") or "").strip()
+            given = str(member.get("given_name_en") or "").strip()
+            if not surname and not given:
+                continue
             members.append({
-                "surname_en": str(member.get("surname_en") or "").strip(),
-                "given_name_en": str(member.get("given_name_en") or "").strip(),
+                "surname_en": surname,
+                "given_name_en": given,
             })
         date_range = cfg.get("date_range") if isinstance(cfg.get("date_range"), dict) else {}
         date_start = str(date_range.get("start") or "").strip()
@@ -307,7 +311,7 @@ class RealAdminStore:
         proxy_pass = (env.get("IPROYAL_PASS") or env.get("PROXY_PASS") or "").strip()
         proxy_configured = bool(proxy_user and proxy_pass)
         proxy_text = f"{proxy_user} / {proxy_pass}" if proxy_configured else ""
-        member_ready = bool(members) and all(m["surname_en"] and m["given_name_en"] for m in members)
+        member_ready = (not members) or all(m["surname_en"] and m["given_name_en"] for m in members)
         required_missing: list[str] = []
         if not username:
             required_missing.append("账号用户名")
@@ -924,9 +928,13 @@ function renderRows() {
     tr.appendChild(cell(release));
 
     const members = div();
-    members.appendChild(div('primary', `成员 ${order.member_count} 人`));
-    const missingMember = !order.member_ready;
-    members.appendChild(div(missingMember ? 'sub-text missing' : 'sub-text', missingMember ? '英文姓名待补（必填）' : '已填写'));
+    if (order.member_count > 0) {
+      members.appendChild(div('primary', `成员 ${order.member_count} 人`));
+      members.appendChild(div(order.member_ready ? 'sub-text' : 'sub-text missing', order.member_ready ? '已填写' : '姓名不完整'));
+    } else {
+      members.appendChild(div('primary', '默认（选填）'));
+      members.appendChild(div('sub-text', '不校验姓名'));
+    }
     tr.appendChild(cell(members));
 
     const complete = div();
@@ -1021,18 +1029,16 @@ function makeSelect(options, value) {
   select.value = value || '';
   return select;
 }
-function addMemberRow(order, member) {
-  const container = document.getElementById('edit-members');
+function addMemberRow(target, member) {
+  const container = target || document.getElementById('edit-members');
   if (!container) return;
   const row = div('member-row');
   const surnameVal = member ? member.surname_en : '';
   const givenVal = member ? member.given_name_en : '';
-  const surname = makeInput('text', surnameVal, '英文姓（必填）');
-  surname.className = surnameVal ? 'member-surname' : 'member-surname input-missing';
-  surname.addEventListener('input', () => surname.classList.toggle('input-missing', !surname.value.trim()));
-  const given = makeInput('text', givenVal, '英文名（必填）');
-  given.className = givenVal ? 'member-given' : 'member-given input-missing';
-  given.addEventListener('input', () => given.classList.toggle('input-missing', !given.value.trim()));
+  const surname = makeInput('text', surnameVal, '护照英文姓，如 ZHANG（选填）');
+  surname.className = 'member-surname';
+  const given = makeInput('text', givenVal, '护照英文名，如 SAN（选填）');
+  given.className = 'member-given';
   const remove = document.createElement('button');
   remove.className = 'ghost small';
   remove.textContent = '删除';
@@ -1239,35 +1245,24 @@ function renderModal() {
 
   editBox.appendChild(formGrid);
 
-  const memberMissing = !order.member_ready;
-  const memberWrap = div(memberMissing ? 'form-field field-missing' : 'form-field');
+  const memberWrap = div('form-field');
   memberWrap.style.marginTop = '12px';
   const memberLabel = document.createElement('label');
-  memberLabel.textContent = '成员英文姓名';
-  const memberStar = document.createElement('span');
-  memberStar.className = 'req';
-  memberStar.textContent = '*';
-  memberLabel.appendChild(memberStar);
-  if (memberMissing) {
-    const tag = document.createElement('span');
-    tag.className = 'missing-tag';
-    tag.textContent = '待填写（必填）';
-    memberLabel.appendChild(tag);
-  }
+  memberLabel.textContent = '成员英文姓名（选填，不填则跳过姓名核对）';
   memberWrap.appendChild(memberLabel);
+  memberWrap.appendChild(div('note', '官网账号已绑定申请人信息，一般无需填写；仅在多人同组需要额外核对确认页姓名时填写。'));
   const memberContainer = div();
   memberContainer.id = 'edit-members';
   memberWrap.appendChild(memberContainer);
   const addMemberBtn = document.createElement('button');
   addMemberBtn.className = 'ghost small';
   addMemberBtn.textContent = '添加成员';
-  addMemberBtn.onclick = () => addMemberRow(order, null);
+  addMemberBtn.onclick = () => addMemberRow(memberContainer, null);
   memberWrap.appendChild(addMemberBtn);
   editBox.appendChild(memberWrap);
 
-  const qaMembers = (order.members && order.members.length) ? order.members : [{surname_en: '', given_name_en: ''}];
   memberContainer.replaceChildren();
-  for (const m of qaMembers) addMemberRow(order, m);
+  for (const m of (order.members || [])) addMemberRow(memberContainer, m);
 
   const qaWrap = div('form-field');
   qaWrap.style.marginTop = '12px';
