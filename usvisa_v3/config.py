@@ -491,6 +491,16 @@ def load_config(config_path, secrets_path, workdir, instance_id: str = "default"
     )
 
 
+def _is_valid_marker_item(item) -> bool:
+    if isinstance(item, str):
+        return bool(item.strip())
+    if isinstance(item, dict):
+        sel = item.get("selector")
+        txt = item.get("text")
+        return bool((isinstance(sel, str) and sel.strip()) or (isinstance(txt, str) and txt.strip()))
+    return False
+
+
 def build_probe_warnings(probes: dict, templates: dict) -> list[str]:
     warnings: list[str] = []
     p4 = probes.get(4)
@@ -498,8 +508,11 @@ def build_probe_warnings(probes: dict, templates: dict) -> list[str]:
         warnings.append("P-4 未完成：登录门槛按内置特征识别")
     templates = templates if isinstance(templates, dict) else {}
     positive = templates.get("no_appointment_positive")
-    if not isinstance(positive, list) or not positive:
+    valid_positive = [item for item in positive if _is_valid_marker_item(item)] if isinstance(positive, list) else []
+    if not valid_positive:
         warnings.append("缺 portal_templates.no_appointment_positive：恢复核对将暂停 existing_status_unclear")
+    elif len(valid_positive) < len(positive):
+        warnings.append("portal_templates.no_appointment_positive 含空条目（缺少 selector 或 text），将被忽略")
     rc = templates.get("route_calibration")
     generic = rc.get("generic_calendar_route") if isinstance(rc, dict) else None
     if generic not in {"interview", "waiver"}:

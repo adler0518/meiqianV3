@@ -37,7 +37,10 @@ from .locks import (
     profile_path,
 )
 from .login import LoginDecision, LoginMachine, LoginOutcome
-from .manual import ManualController, format_countdown, manual_kind_from_login_sample
+from .manual import (
+    ManualController, describe_pause_action, format_countdown,
+    manual_kind_from_login_sample, page_context_hint,
+)
 from .paths import DEFAULT_ACTIVE_DIR, REPO_ROOT, Layout, safe_realpath
 from .power import Caffeinate
 from .probes import member_fingerprint
@@ -1359,6 +1362,12 @@ class InstanceRunner:
                 applied_tz = apply_tz(country or cfg.proxy.country)
             except Exception:
                 applied_tz = None
+        install_dlg = getattr(self._page, "install_dialog_handler", None)
+        if callable(install_dlg):
+            try:
+                install_dlg(self._emit)
+            except Exception:
+                pass
         fp_fn = getattr(self._page, "env_fingerprint", None)
         fp = {}
         if callable(fp_fn):
@@ -2729,10 +2738,12 @@ class InstanceRunner:
                     _call_compat(mark, self._mono())
                 except Exception:
                     pass
+        human_pause = describe_pause_action(req.reason, self._paused_message, req.policy)
+        ctx_hint = page_context_hint(self._page)
         if self._status is not None:
             try:
                 self._status.set_state("PAUSED", step="paused",
-                                       detail=req.detail or req.reason,
+                                       detail=human_pause,
                                        last_error=self._paused_message,
                                        manual_since=None, manual_reason=None)
             except Exception:
@@ -2740,10 +2751,8 @@ class InstanceRunner:
         self._event("pause", {"reason": req.reason, "detail": req.detail,
                               "level": req.level, "policy": req.policy,
                               "post": req.post, "release_at": req.release_at})
-        if req.policy == "ENTER_RECHECK":
-            self._emit("WARNING", f"【等待人工操作】程序已暂停（{self._paused_message}）。请在浏览器处理后发送 recheck 重新核对，或点击停止。")
-        else:
-            self._emit("WARNING", f"【等待人工操作】程序已暂停（{self._paused_message}）。请检查浏览器或配置后点击停止并重新启动。")
+        ctx_suffix = f"（{ctx_hint}）" if ctx_hint else ""
+        self._emit("WARNING", f"【等待人工操作】程序已暂停：{human_pause}{ctx_suffix}")
         if self._alerts is not None and req.reason:
             try:
                 self._alerts.raise_event(f"pause:{req.reason}", req.level or "strong",

@@ -543,6 +543,37 @@ class ManualTests(unittest.TestCase):
         self.assertEqual(self.alerts.resolved, ["manual:cf_challenge"])
         self.assertEqual(ctrl.refresh_message(), "")
 
+    def test_action_guides_and_page_context_hint(self):
+        from usvisa_v3.manual import describe_manual_action, describe_pause_action, page_context_hint
+
+        self.assertIn("Cloudflare", describe_manual_action("first_screen_challenge"))
+        self.assertIn("图形验证码", describe_manual_action("atlas_captcha"))
+        self.assertIn("邮箱", describe_manual_action("email_otp"))
+
+        paused = describe_pause_action("existing_status_unclear", "empty_state_uncalibrated")
+        self.assertIn("portal_templates", paused)
+        self.assertIn("empty_state_uncalibrated", paused)
+
+        payment = describe_pause_action("payment_gate", "")
+        self.assertIn("缴费", payment)
+
+        fallback = describe_pause_action("custom_pause", "自定义报错", policy="ENTER_RECHECK")
+        self.assertIn("自定义报错", fallback)
+        self.assertIn("recheck", fallback)
+
+        class _Raw:
+            url = "https://www.usvisascheduling.com/zh-CN/schedule/"
+            def title(self):
+                return "申请人安排预约"
+
+        class _Page:
+            raw_page = _Raw()
+
+        hint = page_context_hint(_Page())
+        self.assertIn("https://www.usvisascheduling.com/zh-CN/schedule/", hint)
+        self.assertIn("申请人安排预约", hint)
+        self.assertEqual(page_context_hint(None), "")
+
     def test_poll_branches(self):
         rule = make_rule()
 

@@ -752,6 +752,33 @@ class NightAndProbeGateTests(ConfigTestBase):
                     self._load(**kwargs)
                 self.assertIn(keyword, str(ctx.exception))
 
+    def test_probe_warnings_for_empty_marker_items(self):
+        from usvisa_v3.config import build_probe_warnings
+
+        w_empty_only = build_probe_warnings({}, {
+            "no_appointment_positive": [{}],
+            "route_calibration": {"generic_calendar_route": "interview"},
+            "appointment_markers": [],
+            "unknown_containers": [],
+        })
+        self.assertTrue(any("缺 portal_templates.no_appointment_positive" in w for w in w_empty_only))
+
+        w_mixed = build_probe_warnings({}, {
+            "no_appointment_positive": [{"text": "安排预约"}, {}],
+            "route_calibration": {"generic_calendar_route": "interview"},
+            "appointment_markers": [],
+            "unknown_containers": [],
+        })
+        self.assertTrue(any("含空条目" in w for w in w_mixed))
+
+        w_valid = build_probe_warnings({}, {
+            "no_appointment_positive": [{"text": "安排预约"}],
+            "route_calibration": {"generic_calendar_route": "interview"},
+            "appointment_markers": [],
+            "unknown_containers": [],
+        })
+        self.assertFalse(any("no_appointment_positive" in w for w in w_valid))
+
 
 if __name__ == "__main__":
     unittest.main()

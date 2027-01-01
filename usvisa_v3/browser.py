@@ -216,6 +216,51 @@ class Page:
         self._applied_timezone: str | None = None
         self._cf_net_requests: dict[str, str] = {}
         self._cf_net_watching = False
+        self._dialog_watching = False
+        self.last_dialog: dict | None = None
+        self.dialog_history: list[dict] = []
+
+    def install_dialog_handler(self, log_fn=None) -> bool:
+        """通过 CDP Page.javascriptDialogOpening 自动关闭原生 alert/dialog 防止阻塞 JS，并记录弹窗内容。"""
+        if self._dialog_watching or self.raw_page is None:
+            return False
+        driver = getattr(self.raw_page, "_driver", None)
+        run_cdp = getattr(self.raw_page, "run_cdp", None)
+        if driver is None or not callable(getattr(driver, "set_callback", None)) or not callable(run_cdp):
+            return False
+        try:
+            run_cdp("Page.enable")
+        except Exception:
+            return False
+
+        def _on_dialog(**kwargs):
+            dtype = str(kwargs.get("type") or "alert").strip()
+            msg = " ".join(str(kwargs.get("message") or "").split()).strip()
+            url = str(kwargs.get("url") or "").strip()
+            record = {"type": dtype, "message": msg, "url": url}
+            self.last_dialog = record
+            self.dialog_history.append(record)
+            if len(self.dialog_history) > 20:
+                del self.dialog_history[:-20]
+            accept = dtype in {"alert", "beforeunload"}
+            try:
+                run_cdp("Page.handleJavaScriptDialog", accept=accept)
+            except Exception:
+                pass
+            if callable(log_fn):
+                display_msg = msg if len(msg) <= 120 else (msg[:117] + "...")
+                action_word = "已自动确认关闭" if accept else "已自动取消关闭"
+                try:
+                    log_fn("WARNING", f"检测到浏览器原生弹窗（{dtype}）：{display_msg or '无文案'}，{action_word}以防阻塞")
+                except Exception:
+                    pass
+
+        try:
+            driver.set_callback("Page.javascriptDialogOpening", _on_dialog)
+            self._dialog_watching = True
+            return True
+        except Exception:
+            return False
 
     def apply_timezone(self, country: str | None) -> str | None:
         """页面加载前通过 CDP Emulation.setTimezoneOverride 对齐出口地区时区（零 JS 注入）。"""

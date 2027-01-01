@@ -20,6 +20,108 @@ REASON_TEXT = {
     "site_challenge_verify": "核对阶段安全验证",
 }
 
+MANUAL_ACTION_GUIDES = {
+    "first_screen_challenge": "请在浏览器窗口中勾选 Cloudflare「请验证您是真人」验证框，等待自动跳转到登录页",
+    "cf_challenge": "请在浏览器窗口中勾选 Cloudflare「请验证您是真人」安全验证框",
+    "challenge": "请在浏览器窗口中完成安全验证（如 Cloudflare 真人验证）",
+    "site_challenge": "请在浏览器窗口中完成站点安全验证",
+    "site_challenge_verify": "核对预约结果时遇到安全验证，请在浏览器窗口中完成验证",
+    "atlas_captcha": "请在浏览器登录页输入图形验证码并点击登录",
+    "email_otp": "请查收账号邮箱的一次性验证码，在浏览器填入并提交",
+    "access": "页面访问受限或登录会话失效，请在浏览器中刷新页面或重新完成验证",
+}
+
+PAUSE_ACTION_GUIDES = {
+    "empty_state_uncalibrated": "首页未配置有效的“无预约”识别标识，无法判断当前是否已有预约；请核对 config.json 的 portal_templates.no_appointment_positive 后点击停止并重新启动",
+    "empty_marker_not_found": "登录后首页未找到“安排预约”等无预约标识；请查看浏览器当前页面（是否已有预约、尚未缴费或页面未加载完），处理后点击停止并重新启动",
+    "no_context": "未识别到已登录的预约页面上下文；请检查浏览器是否掉线、被拦截或停在异常页，处理后点击停止并重新启动",
+    "payment_gate": "账号停留在缴费页（尚未完成签证费缴纳或收据未生效）；请先在浏览器完成缴费后再启动抢号",
+    "wrong_group": "预约页显示的同行成员与配置不一致；请在浏览器核对「团体成员」名单或修改配置成员后重新启动",
+    "route_unverified": "无法确认当前预约通道类型（面签/免面谈）；请在浏览器核对预约类型并检查 portal_templates.route_calibration 后重新启动",
+    "route_mismatch": "当前预约通道类型与预期不符；请在浏览器人工核对预约路线后再决定是否重启",
+    "submission_unclear": "已发起预约提交但未能读取到确认页；请立刻在浏览器人工核对是否已预约成功，切勿盲目重复抢号",
+    "existing_status_unclear": "恢复核对时无法确定当前账号是否已有预约；请在浏览器确认首页/预约状态后，再发送 recheck 或点击停止并重新启动",
+    "post_missing": "日历页下拉框未加载出目标领馆选项（可能是代理超时/风控或页面接口报错）；请查看浏览器是否弹出错误提示，必要时切换代理后停止重启",
+    "multiple_confirmation_links": "页面出现多个预约确认入口，无法自动判断；请在浏览器人工核对当前预约状态",
+    "appointment_marker_without_link": "页面出现预约状态标识但未找到确认页入口；请在浏览器人工核对是否已有预约",
+    "kba_missing": "登录安全问题缺少对应答案；请在管理台详情页补全安全问题答案后重新启动",
+    "kba_mismatch": "登录安全问题答案不匹配；请在管理台详情页核对并修正安全问题答案后重新启动",
+    "credentials_invalid": "账号或密码被官网拒绝；请在管理台详情页核对账号密码后重新启动",
+    "login_failed": "登录失败；请查看浏览器登录页错误提示并核对账号密码/安全问题后重新启动",
+    "login_stalled": "登录长时间无响应（可能是代理超时或页面卡住）；请查看浏览器页面，必要时切换代理后停止重启",
+    "egress_stale": "代理出口探活超时或断连；请检查或切换代理后点击停止并重新启动",
+    "egress_ip_mismatch": "运行期间代理出口 IP 发生变化（触发安全保护）；请核对官网状态并切换稳定代理后重新启动",
+    "egress_relay_stopped": "本地代理 Relay 已停止；请检查代理配置后点击停止并重新启动",
+    "egress_unavailable": "代理出口不可用；请检查代理账号流量或切换其他代理后重新启动",
+    "blocked": "触发网站访问拦截；请等待一段时间或切换住宅代理后重新启动",
+    "site_blocked": "触发预约站访问拦截；请等待一段时间或切换住宅代理后重新启动",
+    "site_rate_limited": "预约站触发限流；请稍后再试或切换代理后重新启动",
+    "site_error": "预约站返回错误页；请查看浏览器提示，必要时切换代理后停止重启",
+    "site_network_error": "预约站网络连接异常；请检查代理链路后停止重启",
+    "site_unavailable": "预约站暂时不可用；请稍后重试",
+    "network_error": "网络连接异常；请检查代理链路后停止重启",
+    "busy": "页面一直处于加载中状态；请在浏览器确认页面是否卡死，必要时刷新或停止重启",
+    "iframe": "页面出现未识别的内嵌框架（可能是验证或弹窗）；请查看浏览器当前画面并处理",
+    "unknown_container": "页面出现未识别的提示区域或弹窗；请查看浏览器当前画面并人工确认",
+    "read_inconsistent": "连续两次读取页面状态不一致（页面仍在变化或跳转）；请在浏览器确认页面稳定后再试",
+}
+
+
+def page_context_hint(page) -> str:
+    """只读提取当前浏览器页面的简短 URL 与标题提示（无副作用，异常静默）。"""
+    if page is None:
+        return ""
+    raw = getattr(page, "raw_page", None)
+    if raw is None:
+        return ""
+    url = ""
+    title = ""
+    try:
+        val = getattr(raw, "url", "")
+        if isinstance(val, str):
+            url = val.strip()
+    except Exception:
+        url = ""
+    try:
+        title_attr = getattr(raw, "title", None)
+        val = title_attr() if callable(title_attr) else title_attr
+        if isinstance(val, str):
+            title = " ".join(val.split()).strip()
+    except Exception:
+        title = ""
+    if len(url) > 120:
+        url = url[:117] + "..."
+    if len(title) > 50:
+        title = title[:47] + "..."
+    parts = [p for p in (url, title) if p]
+    return f"当前页面：{' | '.join(parts)}" if parts else ""
+
+
+def describe_manual_action(reason: str, detail: str = "") -> str:
+    """将 MANUAL_WAIT 原因转为明确的人工操作指引。"""
+    key = str(reason or "").strip()
+    guide = MANUAL_ACTION_GUIDES.get(key)
+    if guide:
+        return guide
+    clean_detail = str(detail or "").strip()
+    if clean_detail:
+        return f"{clean_detail}（请在打开的浏览器窗口中完成操作）"
+    return "请在打开的浏览器窗口中完成所需的人工操作"
+
+
+def describe_pause_action(reason: str, detail: str = "", policy: str = "EXIT_ONLY") -> str:
+    """将 PAUSED 内部原因码/详情转为清晰的中文说明与操作指引。"""
+    detail_key = str(detail or "").strip()
+    reason_key = str(reason or "").strip()
+    guide = PAUSE_ACTION_GUIDES.get(detail_key) or PAUSE_ACTION_GUIDES.get(reason_key)
+    if guide:
+        code = detail_key if detail_key in PAUSE_ACTION_GUIDES else reason_key
+        return f"{guide}（{code}）"
+    msg = detail_key or reason_key or "未知原因"
+    if policy == "ENTER_RECHECK":
+        return f"{msg}；请在浏览器查看并处理后发送 recheck 重新核对，或点击停止"
+    return f"{msg}；请查看浏览器当前画面或配置，处理后点击停止并重新启动"
+
 
 def _fmt_remain(remain: int) -> str:
     remain = max(0, int(remain))
@@ -163,7 +265,10 @@ class ManualController:
                 pass
         if self._log is not None:
             try:
-                self._log("WARNING", f"【等待人工操作】{self.detail}（请在打开的浏览器窗口中完成操作，程序会自动检测并恢复；{countdown}）")
+                action_guide = describe_manual_action(reason, self.detail)
+                ctx_hint = page_context_hint(self.page)
+                suffix = f"；{ctx_hint}" if ctx_hint else ""
+                self._log("WARNING", f"【等待人工操作】{action_guide}（完成后程序会自动检测并继续；{countdown}{suffix}）")
             except Exception:
                 pass
         self._emit("manual_entered", {"reason": reason, "detail": self.detail})

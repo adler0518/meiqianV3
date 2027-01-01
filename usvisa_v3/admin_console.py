@@ -1348,13 +1348,14 @@ function addMemberRow(target, member) {
 }
 function manualReasonText(reason) {
   const map = {
-    cf_challenge: '请完成 Cloudflare 人机验证（请在浏览器窗口操作）',
-    first_screen_challenge: '请完成首屏安全验证',
-    atlas_captcha: '请输入图形验证码',
-    email_otp: '请输入邮箱验证码',
-    challenge: '请完成安全验证',
-    site_challenge: '请完成站点安全验证',
-    access: '页面访问受限，请人工确认'
+    cf_challenge: '请在浏览器窗口中勾选 Cloudflare「请验证您是真人」安全验证框',
+    first_screen_challenge: '请在浏览器窗口中勾选 Cloudflare「请验证您是真人」验证框，等待自动跳转到登录页',
+    atlas_captcha: '请在浏览器登录页输入图形验证码并点击登录',
+    email_otp: '请查收账号邮箱的一次性验证码，在浏览器填入并提交',
+    challenge: '请在浏览器窗口中完成安全验证',
+    site_challenge: '请在浏览器窗口中完成站点安全验证',
+    site_challenge_verify: '核对预约结果时遇到安全验证，请在浏览器窗口中完成验证',
+    access: '页面访问受限或登录会话失效，请在浏览器中刷新页面或重新完成验证'
   };
   return map[reason] || reason;
 }

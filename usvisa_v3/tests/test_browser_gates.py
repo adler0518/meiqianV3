@@ -588,6 +588,45 @@ class ObserveAndWaitTests(unittest.TestCase):
         self.assertEqual(r2.page_kind, "sign_in")
         self.assertEqual(r2.nav_count, 7)
 
+    def test_dialog_handler_accepts_alert_dismisses_confirm_and_logs(self):
+        callbacks = {}
+        cdp_calls = []
+
+        class _Driver:
+            def set_callback(self, event, fn):
+                callbacks[event] = fn
+
+        class _Raw:
+            _driver = _Driver()
+
+            def run_cdp(self, method, **kwargs):
+                cdp_calls.append((method, kwargs))
+                return {}
+
+        logs = []
+        page = Page(_Raw())
+        self.assertTrue(page.install_dialog_handler(lambda level, msg: logs.append((level, msg))))
+        self.assertFalse(page.install_dialog_handler(lambda level, msg: logs.append((level, msg))))
+        self.assertIn("Page.javascriptDialogOpening", callbacks)
+
+        callbacks["Page.javascriptDialogOpening"](
+            type="alert",
+            message="An error has occurred!",
+            url="https://www.usvisascheduling.com/zh-CN/schedule/",
+        )
+        self.assertEqual(page.last_dialog["message"], "An error has occurred!")
+        self.assertEqual(cdp_calls[-1], ("Page.handleJavaScriptDialog", {"accept": True}))
+        self.assertIn("An error has occurred!", logs[-1][1])
+        self.assertIn("已自动确认关闭", logs[-1][1])
+
+        callbacks["Page.javascriptDialogOpening"](
+            type="confirm",
+            message="Are you sure?",
+            url="https://www.usvisascheduling.com/zh-CN/schedule/",
+        )
+        self.assertEqual(cdp_calls[-1], ("Page.handleJavaScriptDialog", {"accept": False}))
+        self.assertIn("已自动取消关闭", logs[-1][1])
+
     def test_wait_page_success_and_timeout(self):
         clock = FakeMonotonic(100.0)
         sleeps = []
