@@ -285,6 +285,16 @@ class JsHarnessTests(unittest.TestCase):
         self.assertEqual(res["status"], "no_appointment")
         self.assertEqual(res["positive_marker"], "目前没有预约")
 
+        text_only_rule = payload(
+            route="auto", verified=False,
+            templates={"no_appointment_positive": [{"text": "目前没有预约"}]},
+        )
+        text_only_res = self.h.calendar("portal_empty_calibrated.html", action="appointment_status",
+                                        rule=text_only_rule, path=status_path)
+        self.assertEqual(text_only_res["kind"], "appointment_status")
+        self.assertEqual(text_only_res["status"], "no_appointment")
+        self.assertEqual(text_only_res["positive_marker"], "目前没有预约")
+
         uncal = self.h.calendar("portal_empty_uncalibrated.html", action="appointment_status",
                                 rule=payload(route="auto", verified=False, templates={}), path=status_path)
         self.assertEqual(uncal["status"], "indeterminate")

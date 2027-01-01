@@ -397,8 +397,14 @@ function markerItems(value) {
   for (const item of list) {
     if (typeof item === "string") {
       if (clean(item)) out.push({selector: clean(item), text: ""});
-    } else if (item && typeof item === "object" && clean(item.selector)) {
-      out.push({selector: clean(item.selector), text: clean(item.text || "")});
+    } else if (item && typeof item === "object") {
+      const selector = clean(item.selector || "");
+      const text = clean(item.text || "");
+      if (selector) {
+        out.push({selector, text});
+      } else if (text) {
+        out.push({selector: 'a,button,[role="button"],span,div,p,li,h1,h2,h3,h4', text});
+      }
     }
   }
   return out;
