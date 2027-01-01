@@ -28,9 +28,11 @@ return (() => {
 
   const BLOCK_RE = /error\s*1015|access denied|访问被拒绝|rate limit|请求过于频繁|too many requests|error\s*1020|\b1020\b/i;
   const CHALLENGE_RE = /请稍候|just a moment|安全验证|verify you are human|verifying you are human|checking your browser|确认您是真人|验证您是真人/i;
-  const blocked = BLOCK_RE.test(pageText) || navStatus === 401 || navStatus === 403 || navStatus === 429;
   const challengeMarkup = Boolean(document.querySelector("#challenge-running, #cf-challenge-running, #challenge-stage")) ||
     nodes('iframe[src*="challenges.cloudflare.com"]').some(visible);
+  const challengeHit = CHALLENGE_RE.test(pageText) || challengeMarkup;
+  // Cloudflare 挑战页的导航响应常为 403：挑战信号优先于 HTTP 状态码，避免把挑战页误判为 blocked
+  const blocked = BLOCK_RE.test(pageText) || (!challengeHit && (navStatus === 401 || navStatus === 403 || navStatus === 429));
 
   const captchaInput = nodes("input").filter(el => visible(el) &&
     /captcha|验证码/i.test([el.id || "", el.name || "", el.placeholder || ""].join(" ")));
@@ -115,7 +117,7 @@ return (() => {
 
   let kind = "unknown";
   if (blocked) kind = "blocked";
-  else if (CHALLENGE_RE.test(pageText) || challengeMarkup) kind = "cf_challenge";
+  else if (challengeHit) kind = "cf_challenge";
   else if (/changepassword|resetpassword/i.test(location.href || "") || (get("newPassword") && visible(get("newPassword")))) kind = "password_change";
   else if (captcha.present) kind = "atlas_captcha";
   else if (otp.present) kind = "email_otp";
@@ -223,10 +225,11 @@ return (() => {
 
   // 填写后重新同步分类，不复用旧 DOM 结果（不发起任何网络请求/长等待）
   function classifyAgain() {
-    const nowBlocked = BLOCK_RE.test((document.title + "\n" + ((document.body && document.body.innerText) || "")).toLowerCase()) || navStatus === 401 || navStatus === 403 || navStatus === 429;
-    const nowChallenge = CHALLENGE_RE.test((document.title + "\n" + ((document.body && document.body.innerText) || "")).toLowerCase()) ||
+    const nowText = (document.title + "\n" + ((document.body && document.body.innerText) || "")).toLowerCase();
+    const nowChallenge = CHALLENGE_RE.test(nowText) ||
       Boolean(document.querySelector("#challenge-running, #cf-challenge-running, #challenge-stage")) ||
       nodes('iframe[src*="challenges.cloudflare.com"]').some(visible);
+    const nowBlocked = BLOCK_RE.test(nowText) || (!nowChallenge && (navStatus === 401 || navStatus === 403 || navStatus === 429));
     const capIn = nodes("input").filter(el => visible(el) &&
       /captcha|验证码/i.test([el.id || "", el.name || "", el.placeholder || ""].join(" ")));
     const capImg = nodes("img").filter(el => visible(el) &&

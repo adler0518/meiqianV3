@@ -293,6 +293,49 @@ class StartupCheckTests(unittest.TestCase):
         self.assertTrue(sleeps)
         self.assertLessEqual(len(sleeps), 20)
 
+    def test_egress_startup_default_probe_reuses_one_keepalive_session(self):
+        relay = FakeLeaseRelay(port=24680)
+        mono = Monotonic(100.0)
+        created = []
+        calls = []
+
+        def make_session():
+            s = FakeSession(FakeResponse())
+
+            def fake_get(url, **kwargs):
+                calls.append(kwargs)
+                mono.advance(0.4)
+                return s.response
+
+            s.get = fake_get  # type: ignore[method-assign]
+            created.append(s)
+            return s
+
+        with mock.patch.object(egress_mod.requests, "Session", make_session):
+            result = startup_check(relay, None, lifetime_minutes=30,
+                                   sleep=lambda sec: mono.advance(sec), mono=mono)
+        # 两次采样共用同一个 keep-alive session（复用连接降低 RTT），结束后统一关闭
+        self.assertEqual(len(created), 1)
+        self.assertEqual(len(calls), 2)
+        self.assertTrue(created[0].closed)
+        self.assertFalse(created[0].trust_env)
+        self.assertEqual(len(result.samples), 2)
+        self.assertGreaterEqual(result.samples[1].started_mono - result.samples[0].started_mono, 1.0 - 1e-9)
+        # 复用后样本 RTT 小，可完成时钟锚定（uncertainty ≤1.5s）
+        from usvisa_v3.clock import Clock
+        clock, accepted = Clock.from_samples(result.samples, mono_fn=lambda: 100.0)
+        self.assertTrue(clock.anchored)
+        self.assertEqual(len(accepted), 1)
+
+
+class ProbeExternalSessionTests(unittest.TestCase):
+    def test_external_session_not_closed(self):
+        mono = Monotonic(10.0)
+        session = FakeSession()
+        sample = probe_egress(1234, mono=mono, session=session)
+        self.assertTrue(sample.ok)
+        self.assertFalse(session.closed)
+
 
 class EgressMonitorTests(unittest.TestCase):
     def _monitor(self, *, relay=None, probe=None, clock=None, now=100.0, lock=None,

@@ -21,7 +21,7 @@ from . import relay as relay_mod
 from . import state as state_mod
 from .alerts import AlertWorker
 from .booker import Booker, BookResult, progress_key
-from .browser import ChromeLauncher, PageActionError, PageNetworkError
+from .browser import ChromeLauncher, PageActionError, PageNetworkError, chrome_available
 from .budget import Budget
 from .clock import Clock
 from .config import load_config
@@ -112,7 +112,7 @@ _ORIGINALS = {
 def _resolve(name: str):
     mod, attr, original = _ORIGINALS[name]
     current = globals().get(name)
-    if current is not original:
+    if current is not None and current is not original:
         return current
     return getattr(mod, attr, original)
 
@@ -423,11 +423,29 @@ class InstanceRunner:
         return value
 
     def _emit(self, level: str, message: str) -> None:
+        text = message
+        try:
+            text = self.redactor.text(message)
+        except Exception:
+            pass
         if self._evidence is not None:
             try:
                 self._evidence.log(level, message)
             except Exception:
                 pass
+        try:
+            _write_line(self.out, f"{iso_local()} [{self.instance_id}] {level.upper()} {text}")
+        except Exception:
+            pass
+
+    def _stage(self, detail: str) -> None:
+        """阶段实时进展：同步 status.detail（管理台实时显示）并写入运行日志。"""
+        if self._status is not None:
+            try:
+                self._status.update(detail=detail)
+            except Exception:
+                pass
+        self._emit("INFO", f"stage {detail}")
 
     def _event(self, kind: str, data: dict | None = None, *, mono: float | None = None) -> None:
         if self._evidence is not None:
@@ -796,7 +814,10 @@ class InstanceRunner:
         )
         input_factory = self.deps.input_factory or _resolve("InputPort")
         stream = self.deps.stdin if self.deps.stdin is not None else sys.stdin
-        self._input = input_factory(self.mode, self._on_command, stream=stream, log_fn=self._emit)
+        # 管理台启动的 worker 忽略 stdin EOF（管理台重启不应中断运行中的守候/人机验证）
+        ignore_eof = os.environ.get("USVISA_WORKER_IGNORE_STDIN_EOF") == "1"
+        self._input = _call_compat(input_factory, self.mode, self._on_command, stream=stream,
+                                   log_fn=self._emit, ignore_eof=ignore_eof)
         self._install_signals()
         if self._status is not None:
             try:
@@ -972,6 +993,7 @@ class InstanceRunner:
         cfg = self.cfg
         deps = self.deps
         self._check_stop()
+        self._stage("启动自检：检查 Chrome 是否可用")
 
         # 4 Chrome 可用性
         avail_fn = deps.chrome_available_fn or _resolve("chrome_available")
@@ -985,6 +1007,7 @@ class InstanceRunner:
                          last_error="启动自检失败：Chrome 不可用",
                          message="启动自检失败：Chrome 不可用",
                          event_id="self_check_failed")
+        self._stage("启动自检：Chrome 可用，清理残留浏览器并检查 profile 锁")
 
         # 5 清理残留自有 Chrome
         cleanup_fn = deps.cleanup_owned_chrome_fn or _resolve("cleanup_owned_chrome")
@@ -1049,6 +1072,7 @@ class InstanceRunner:
         if getattr(check, "degraded", False):
             self._caffeinate_degraded_logged = True
             self._emit("WARNING", "caffeinate_assertion=degraded")
+        self._stage("启动自检：防休眠已启动，准备启动本地代理")
 
         # 8 Relay
         relay_factory = deps.relay_factory or _resolve("Relay")
@@ -1061,6 +1085,7 @@ class InstanceRunner:
                 self._status.update(relay_alive=True)
             except Exception:
                 pass
+        self._stage(f"启动自检：本地代理转发已启动（端口 {port}），正在经代理申请出口 IP 并采样（第 1/2 次）")
 
         # 9 出口启动自检
         self._check_stop()
@@ -1106,6 +1131,7 @@ class InstanceRunner:
         want_country = str(getattr(cfg.proxy, "country", "") or "").lower()
         if country and want_country and str(country).lower() != want_country:
             self._emit("WARNING", f"egress_country_mismatch expected={want_country} got={country}")
+        self._stage(f"启动自检：出口 IP {initial_ip}（{country or '未知'}）已确认，两次采样一致")
 
         # 10 时钟估算（仅经本实例同一代理的 Date 头）
         clock_factory = deps.clock_factory or _resolve("Clock")
@@ -1147,6 +1173,7 @@ class InstanceRunner:
             })
         except Exception:
             self._event("clock_anchor", {"offset_ms": offset_ms, "uncertainty_ms": uncertainty_ms})
+        self._stage(f"启动自检：时钟锚定完成（偏移 {offset_ms:+.1f} ms，不确定度 ±{uncertainty_ms:.1f} ms）")
 
         # 11 跨实例活动登记
         self._check_stop()
@@ -1197,6 +1224,7 @@ class InstanceRunner:
         except Exception:
             workdir_real = str(self.workdir)
         self._event("instance_registered", {"egress_ip": initial_ip, "workdir_real": workdir_real})
+        self._stage("启动自检：跨实例活动登记完成")
 
         # 12 读取调度状态 + 恢复来源判定
         store_factory = deps.release_store_factory or _resolve("ReleaseStateStore")
@@ -1302,6 +1330,7 @@ class InstanceRunner:
                 self._status.update(chrome_pid=getattr(session, "pid", None), chrome_running=True)
             except Exception:
                 pass
+        self._stage(f"启动自检：Chrome 浏览器已启动（PID {getattr(session, 'pid', None)}）")
 
         scheduler_factory = deps.scheduler_factory or _resolve("Scheduler")
         scheduler = scheduler_factory(
@@ -1364,7 +1393,8 @@ class InstanceRunner:
             raise greq
         self._refresh_status()
         if self._status is not None:
-            self._status.set_state("FIRST_SCREEN", step="first_screen", detail="首屏检查",
+            self._status.set_state("FIRST_SCREEN", step="first_screen",
+                                   detail="加载预约站页面中（首屏检查）…",
                                    manual_since=None, manual_reason=None)
         rule = self._scheduler.rule_for(self.cfg.posts[0])
         nav = None
@@ -2458,6 +2488,7 @@ class InstanceRunner:
 
     # ---- 人工门 ----
     def _step_manual(self, ctx):
+        paused_streak = 0
         while True:
             self._check_stop()
             now = self._mono()
@@ -2490,6 +2521,8 @@ class InstanceRunner:
                 self._sleep(self.deps.pause_sleep)
                 continue
             pk = str(getattr(poll, "kind", "") or "waiting")
+            if pk != "paused":
+                paused_streak = 0
             if pk == "manual":
                 reason = str(getattr(poll, "reason", "") or "") or self._manual.reason or "challenge"
                 detail = str(getattr(poll, "detail", "") or "")
@@ -2522,6 +2555,12 @@ class InstanceRunner:
             if pk == "paused":
                 reason = str(getattr(poll, "reason", "") or "") or "paused"
                 detail = str(getattr(poll, "detail", "") or "")
+                # 防抖：人机验证切换/页面瞬时抖动可能短暂得到 blocked，连续 3 次确认才暂停退出（避免误关 Chrome）
+                paused_streak += 1
+                if paused_streak < 3:
+                    self._emit("WARNING", f"manual_pause_pending {paused_streak}/3 reason={reason}")
+                    self._sleep(0.5)
+                    continue
                 try:
                     self._manual.leave()
                 except Exception:
@@ -2545,7 +2584,7 @@ class InstanceRunner:
                 self._resume_source = "in_process_manual"
                 self._pause_started_wall = pause_started
                 self._resume_at_wall = resume_at
-                self._emit("INFO", f"manual_resumed reason={old_reason}")
+                self._emit("INFO", f"manual_resumed 人工验证已通过/页面已恢复（{old_reason} -> {pk}），继续流程")
                 self._event("resume", {"source": "in_process_manual", "reason": old_reason})
                 stage = str(ctx.get("stage") or "")
                 if pk == "recovered_login":
@@ -3035,6 +3074,7 @@ class InstanceRunner:
 
     # ---- 清理（所有退出路径）----
     def _cleanup(self, result: _Result) -> None:
+        self._emit("INFO", f"cleanup start exit_code={result.exit_code} reason={result.exit_reason}")
         try:
             if self._input is not None:
                 self._input.stop()
@@ -3064,12 +3104,14 @@ class InstanceRunner:
                         self._status.update(chrome_running=False)
                     except Exception:
                         pass
+                self._emit("INFO", f"chrome_closed pid={getattr(self._chrome, 'pid', None)}")
             else:
                 if self._status is not None:
                     try:
                         self._status.update(chrome_running=True)
                     except Exception:
                         pass
+                self._emit("INFO", "chrome_kept window_on_exit=keep")
         try:
             self._safe_stop_relay()
         except Exception:
@@ -3162,6 +3204,7 @@ class InstanceRunner:
                     stop_evt.set()
             except Exception:
                 pass
+        self._emit("INFO", f"worker_exit exit_code={result.exit_code} reason={result.exit_reason}")
 
 
 def _make_out(out, err):

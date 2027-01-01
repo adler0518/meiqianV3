@@ -110,7 +110,7 @@ def _upsert_env_lines(lines: list[str], updates: dict[str, str]) -> list[str]:
     return result
 
 
-def _read_log_tail(path: Path, max_lines: int = 12) -> list[str]:
+def _read_log_tail(path: Path, max_lines: int = 40) -> list[str]:
     try:
         if not path.exists():
             return []
@@ -118,7 +118,47 @@ def _read_log_tail(path: Path, max_lines: int = 12) -> list[str]:
     except OSError:
         return []
     lines = [line for line in text.splitlines() if line.strip()]
+    for index in range(len(lines) - 1, -1, -1):
+        if lines[index].startswith("=== ["):
+            lines = lines[index:]
+            break
     return lines[-max_lines:]
+
+
+def _latest_run_status(workdir: Path) -> dict[str, Any] | None:
+    runs_dir = workdir / "runs"
+    try:
+        run_dirs = sorted((p for p in runs_dir.iterdir() if p.is_dir()),
+                          key=lambda p: p.name, reverse=True)[:3]
+    except OSError:
+        return None
+    for run_dir in run_dirs:
+        try:
+            data = json.loads((run_dir / "status.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if isinstance(data, dict):
+            return data
+    return None
+
+
+def _status_process_alive(status: dict[str, Any] | None) -> bool:
+    if not isinstance(status, dict):
+        return False
+    pid = status.get("pid")
+    if not isinstance(pid, int) or pid <= 0:
+        return False
+    try:
+        import psutil
+        proc = psutil.Process(pid)
+        if not proc.is_running() or proc.status() == psutil.STATUS_ZOMBIE:
+            return False
+        created = status.get("process_create_time")
+        if created is not None and abs(proc.create_time() - float(created)) > 1.0:
+            return False
+        return True
+    except Exception:
+        return False
 
 
 def _resolve_path(master_dir: Path, value: str, default: str | None = None) -> Path:
@@ -339,16 +379,27 @@ class RealAdminStore:
                 phase = "idle"
         status = phase
         proc = self._workers.get(entry["id"])
-        worker_running = proc is not None and proc.poll() is None
-        worker_pid = getattr(proc, "pid", None) if worker_running else None
-        worker_exit_code = proc.poll() if (proc is not None and not worker_running) else None
+        mem_running = proc is not None and proc.poll() is None
+        status_doc = _latest_run_status(entry["workdir"])
+        sd = status_doc if isinstance(status_doc, dict) else {}
+        status_alive = bool(sd) and _status_process_alive(sd)
+        worker_running = mem_running or status_alive
+        worker_pid = (getattr(proc, "pid", None) if mem_running else None) or (
+            sd.get("pid") if status_alive else None)
+        worker_exit_code = proc.poll() if (proc is not None and not mem_running) else None
         log_path = entry["workdir"] / "logs" / "console_worker.log"
         worker_log_tail = _read_log_tail(log_path)
-        if worker_running and status == "idle":
+        run_state = str(sd.get("state") or "")
+        if run_state:
+            status = run_state
+        elif worker_running and status == "idle":
             status = "SELF_CHECK"
         status_label = STATE_LABELS.get(status, status)
+        run_detail = str(sd.get("detail") or "").strip()
         if entry.get("load_error"):
             detail = f"配置读取异常：{entry['load_error']}"
+        elif run_detail:
+            detail = run_detail
         elif worker_running:
             detail = f"守候进程运行中（PID {worker_pid}）：{status_label}"
         elif worker_exit_code is not None and worker_exit_code != 0:
@@ -392,7 +443,7 @@ class RealAdminStore:
             "required_missing": required_missing,
             "status": status,
             "status_label": status_label,
-            "current_step": status_label,
+            "current_step": run_detail or status_label,
             "detail": detail,
             "release_rule": _release_rule_text(target_post),
             "next_release_at": next_release_at,
@@ -402,6 +453,20 @@ class RealAdminStore:
             "worker_pid": worker_pid,
             "worker_exit_code": worker_exit_code,
             "worker_log_tail": worker_log_tail,
+            "run_id": sd.get("run_id"),
+            "run_updated_at": sd.get("updated_at"),
+            "chrome_running": bool(sd.get("chrome_running")),
+            "chrome_pid": sd.get("chrome_pid"),
+            "relay_alive": bool(sd.get("relay_alive")),
+            "egress_ip": sd.get("egress_ip"),
+            "egress_country": sd.get("egress_country"),
+            "egress_state": sd.get("egress_state"),
+            "manual_reason": sd.get("manual_reason"),
+            "manual_since": sd.get("manual_since"),
+            "clock_offset_ms": sd.get("clock_offset_ms"),
+            "clock_uncertainty_ms": sd.get("clock_uncertainty_ms"),
+            "night_rest_active": bool(sd.get("night_rest_active")),
+            "run_last_error": sd.get("last_error"),
             "created_at": created_at,
             "updated_at": updated_at,
             "load_error": entry.get("load_error"),
@@ -608,6 +673,9 @@ class RealAdminStore:
             proc = self._workers.get(order_id)
             if proc is not None and proc.poll() is None:
                 return False, "该实例已在运行中", 400
+            status_doc = _latest_run_status(entry["workdir"])
+            if _status_process_alive(status_doc):
+                return False, f"该实例已在运行中（PID {status_doc.get('pid')}）", 400
             public = self._public(entry)
             missing = public.get("required_missing") or []
             if missing:
@@ -663,6 +731,7 @@ class RealAdminStore:
                     close_fds=True,
                     text=True,
                     bufsize=1,
+                    env={**os.environ, "USVISA_WORKER_IGNORE_STDIN_EOF": "1"},
                 )
                 log_fp.close()
             except OSError as exc:
@@ -676,6 +745,25 @@ class RealAdminStore:
                 return False, "order not found", 404
             proc = self._workers.get(order_id)
             if proc is None or proc.poll() is not None:
+                # 管理台重启后内存句柄丢失：依据 runs 最新 status.json 的 pid 停止仍在运行的 worker
+                entry = self.orders[order_id]
+                status_doc = _latest_run_status(entry["workdir"])
+                if not _status_process_alive(status_doc):
+                    return True, "", 200
+                pid = int(status_doc.get("pid"))
+                try:
+                    os.kill(pid, signal.SIGINT)
+                except (OSError, ValueError):
+                    return True, "", 200
+                deadline = time.monotonic() + 2.0
+                while time.monotonic() < deadline:
+                    if not _status_process_alive(status_doc):
+                        return True, "", 200
+                    time.sleep(0.05)
+                try:
+                    os.kill(pid, signal.SIGTERM)
+                except (OSError, ValueError):
+                    pass
                 return True, "", 200
             try:
                 if proc.stdin is not None:
@@ -768,6 +856,10 @@ code { background: #eef2f7; padding: 2px 5px; border-radius: 5px; }
 .control-note strong { color: #18202a; }
 .control-note .active-mode { color: #1d765c; font-weight: 700; }
 .log-box { margin-top: 10px; padding: 8px 10px; border-radius: 8px; background: #0f172a; color: #e2e8f0; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; line-height: 1.5; max-height: 160px; overflow: auto; white-space: pre-wrap; word-break: break-all; }
+.live-status { margin-top: 10px; padding: 9px 11px; border-radius: 8px; background: #f0f9ff; border: 1px solid #bae6fd; font-size: 12px; line-height: 1.7; color: #0c4a6e; }
+.live-row { display: flex; gap: 8px; }
+.live-label { flex: 0 0 76px; color: #486581; font-weight: 700; }
+.live-value { flex: 1; word-break: break-all; }
 .form-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 10px 14px; }
 .form-field { display: flex; flex-direction: column; gap: 4px; }
 .form-field label { color: #486581; font-size: 12px; font-weight: 600; }
@@ -1048,6 +1140,18 @@ function addMemberRow(target, member) {
   row.appendChild(remove);
   container.appendChild(row);
 }
+function manualReasonText(reason) {
+  const map = {
+    cf_challenge: '等待人工完成 Cloudflare 人机验证（请在浏览器窗口操作）',
+    first_screen_challenge: '等待人工完成首屏安全验证',
+    atlas_captcha: '等待人工输入图形验证码',
+    email_otp: '等待人工输入邮箱验证码',
+    challenge: '等待人工完成安全验证',
+    site_challenge: '等待人工完成站点安全验证',
+    access: '页面访问受限，请人工确认'
+  };
+  return map[reason] || reason;
+}
 function renderControlSection(order) {
   const box = div('section');
   box.id = 'modal-control-section';
@@ -1125,6 +1229,26 @@ function renderControlSection(order) {
   }
   note.appendChild(line2);
   box.appendChild(note);
+
+  const live = div('live-status');
+  live.id = 'live-status';
+  const addLive = (label, value) => {
+    if (value === undefined || value === null || value === '') return;
+    const line = div('live-row');
+    line.appendChild(div('live-label', label));
+    line.appendChild(div('live-value', value));
+    live.appendChild(line);
+  };
+  addLive('实时状态', order.detail || '');
+  addLive('浏览器', order.chrome_running ? `运行中（PID ${order.chrome_pid}）` : '未运行');
+  addLive('代理出口', order.egress_ip ? `${order.egress_ip}（${order.egress_country || '未知'}）${order.egress_state === 'verified' ? ' · 已验证' : ''}` : '未申请');
+  addLive('本地 Relay', order.relay_alive ? '运行中' : '未运行');
+  if (order.manual_reason) addLive('人工验证', manualReasonText(order.manual_reason));
+  if (order.clock_uncertainty_ms !== null && order.clock_uncertainty_ms !== undefined) {
+    addLive('时钟锚定', `偏移 ${order.clock_offset_ms} ms · 不确定度 ±${order.clock_uncertainty_ms} ms`);
+  }
+  if (order.night_rest_active) addLive('夜间静音', '生效中（23:00-07:00）');
+  box.appendChild(live);
 
   if (order.worker_running || (order.worker_log_tail && order.worker_log_tail.length)) {
     const logBox = div('log-box', (order.worker_log_tail || []).join('\n') || '脚本已启动，等待日志输出...');

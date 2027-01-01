@@ -4,6 +4,7 @@ from __future__ import annotations
 import http.client
 import json
 import os
+import signal
 import socket
 import tempfile
 import threading
@@ -11,6 +12,7 @@ import unittest
 from contextlib import contextmanager, redirect_stderr
 from io import StringIO
 from pathlib import Path
+from unittest import mock
 
 from usvisa_v3 import admin_console as ac
 
@@ -330,6 +332,98 @@ class RealStoreTests(unittest.TestCase):
                 saved = json.loads(config_path.read_text(encoding="utf-8"))
                 self.assertEqual(saved["pacing"]["start_mode"], "before_release")
                 self.assertEqual(saved["pacing"]["start_before_release_minutes"], 15)
+
+    def test_public_reflects_live_status_json_chrome_egress_manual(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            with _instance(tmp_path) as (master, _config, _secrets):
+                run_dir = tmp_path / "instances" / "gj_shanghai" / "runs" / "20260101-000000"
+                run_dir.mkdir(parents=True)
+                (run_dir / "status.json").write_text(json.dumps({
+                    "version": 1, "run_id": "20260101-000000", "instance_id": "gj_shanghai",
+                    "pid": 43210, "state": "MANUAL_WAIT",
+                    "detail": "Cloudflare 安全验证（距下次放号还有 5265 分 56 秒）",
+                    "chrome_running": True, "chrome_pid": 43211, "relay_alive": True,
+                    "egress_ip": "67.165.3.123", "egress_country": "US", "egress_state": "verified",
+                    "manual_reason": "cf_challenge", "manual_since": "2026-12-31T23:09:37+08:00",
+                    "clock_offset_ms": 540.2, "clock_uncertainty_ms": 755.6,
+                    "night_rest_active": True, "last_error": "人工验证：Cloudflare 安全验证",
+                }, ensure_ascii=False), encoding="utf-8")
+                log_dir = tmp_path / "instances" / "gj_shanghai" / "logs"
+                log_dir.mkdir(parents=True, exist_ok=True)
+                (log_dir / "console_worker.log").write_text(
+                    "=== [2026-12-31T22:48:58+08:00] 控制台启动 worker（立即开始）===\n"
+                    "2026-12-31T22:48:58+08:00 [gj_shanghai] STRONG 启动自检失败：Chrome 不可用\n"
+                    "=== [2026-12-31T23:09:22+08:00] 控制台启动 worker（立即开始）===\n"
+                    "2026-12-31T23:09:26+08:00 [gj_shanghai] INFO stage 启动自检：出口 IP 67.165.3.123（US）已确认\n",
+                    encoding="utf-8")
+                store = ac.RealAdminStore(master)
+                order = store.snapshot()[0]
+                self.assertEqual(order["status"], "MANUAL_WAIT")
+                self.assertEqual(order["status_label"], "需要人工")
+                self.assertIn("Cloudflare 安全验证", order["detail"])
+                self.assertIn("Cloudflare 安全验证", order["current_step"])
+                self.assertTrue(order["chrome_running"])
+                self.assertEqual(order["chrome_pid"], 43211)
+                self.assertTrue(order["relay_alive"])
+                self.assertEqual(order["egress_ip"], "67.165.3.123")
+                self.assertEqual(order["egress_country"], "US")
+                self.assertEqual(order["manual_reason"], "cf_challenge")
+                self.assertEqual(order["clock_uncertainty_ms"], 755.6)
+                # 日志只保留最后一次启动之后的内容（不混入旧失败运行）
+                self.assertEqual(order["worker_log_tail"][0],
+                                 "=== [2026-12-31T23:09:22+08:00] 控制台启动 worker（立即开始）===")
+                self.assertTrue(any("INFO stage" in line for line in order["worker_log_tail"]))
+                self.assertFalse(any("Chrome 不可用" in line for line in order["worker_log_tail"]))
+
+    def test_status_process_alive_checks_pid_and_create_time(self):
+        import psutil
+        me = psutil.Process()
+        self.assertTrue(ac._status_process_alive({"pid": os.getpid(),
+                                                 "process_create_time": me.create_time()}))
+        self.assertFalse(ac._status_process_alive({"pid": os.getpid(),
+                                                  "process_create_time": me.create_time() + 999.0}))
+        self.assertFalse(ac._status_process_alive({"pid": 99999999}))
+        self.assertFalse(ac._status_process_alive(None))
+
+    def test_worker_running_detected_from_status_json_after_console_restart(self):
+        import psutil
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            with _instance(tmp_path) as (master, _config, _secrets):
+                run_dir = tmp_path / "instances" / "gj_shanghai" / "runs" / "20260101-000000"
+                run_dir.mkdir(parents=True)
+                (run_dir / "status.json").write_text(json.dumps({
+                    "version": 1, "run_id": "20260101-000000", "state": "MANUAL_WAIT",
+                    "detail": "Cloudflare 安全验证", "pid": os.getpid(),
+                    "process_create_time": psutil.Process().create_time(),
+                }, ensure_ascii=False), encoding="utf-8")
+                store = ac.RealAdminStore(master)
+                order = store.snapshot()[0]
+                self.assertTrue(order["worker_running"])
+                self.assertEqual(order["worker_pid"], os.getpid())
+                ok, error, code = store.start_worker("gj_shanghai", immediate=True)
+                self.assertFalse(ok)
+                self.assertEqual(code, 400)
+                self.assertIn("已在运行中", error)
+
+    def test_stop_worker_falls_back_to_status_pid_sigint(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            with _instance(tmp_path) as (master, _config, _secrets):
+                run_dir = tmp_path / "instances" / "gj_shanghai" / "runs" / "20260101-000000"
+                run_dir.mkdir(parents=True)
+                (run_dir / "status.json").write_text(json.dumps({
+                    "version": 1, "state": "MANUAL_WAIT", "pid": 43210,
+                }, ensure_ascii=False), encoding="utf-8")
+                store = ac.RealAdminStore(master)
+                killed = []
+                with mock.patch.object(ac, "_status_process_alive", side_effect=[True, False]), \
+                        mock.patch.object(ac.os, "kill", side_effect=lambda pid, sig: killed.append((pid, sig))):
+                    ok, error, code = store.stop_worker("gj_shanghai")
+                self.assertTrue(ok, error)
+                self.assertEqual(code, 200)
+                self.assertEqual(killed, [(43210, signal.SIGINT)])
 
 
 class AdminHtmlTests(unittest.TestCase):

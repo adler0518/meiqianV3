@@ -311,7 +311,7 @@ class ScheduledWaitTests(ScheduledWaitTestBase):
         self.assertGreaterEqual(clock.now_local(), datetime(2026, 6, 1, 14, 45, 0, tzinfo=CHINA))
         self.assertEqual(seen["state"], "SELF_CHECK")
         self.assertEqual(seen["step"], "self_check")
-        self.assertEqual(seen["state_detail"], "启动自检")
+        self.assertTrue(seen["state_detail"].startswith("启动自检"))
         events = _read_events(workdir)
         ends = [e for e in events if e["type"] == "scheduled_wait_end"]
         self.assertEqual(len(ends), 1)
@@ -840,6 +840,15 @@ class FinalizeAndEntryTests(ScheduledWaitTestBase):
                         deps=deps, out=io.StringIO(), err=err)
         self.assertEqual(rc, 1)
         self.assertIn("本实例正在运行", err.getvalue())
+
+
+class ResolveFallbackTests(unittest.TestCase):
+    def test_resolve_returns_original_for_unimported_names(self):
+        from usvisa_v3 import browser, main_loop
+        # 回归：未在模块顶部 import 的 _ORIGINALS 键曾使 _resolve 返回 None，
+        # 导致 SELF_CHECK 第 4 步误报 Chrome 不可用
+        self.assertIs(main_loop._resolve("chrome_available"), browser.chrome_available)
+        self.assertTrue(callable(main_loop._resolve("probe_egress")))
 
 
 class _DummyLock:

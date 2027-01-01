@@ -30,7 +30,7 @@ EXPIRED_MESSAGES = (
     "session has expired", "session expired", "session has timed out",
     "会话已过期", "会话已超时", "登录已失效", "登录已过期",
 )
-PAGE_SNAPSHOT = r"""(() => {
+PAGE_SNAPSHOT = r"""return (() => {
 const url = location.protocol === 'https:' ? location.origin + location.pathname : location.protocol;
 if (!['www.usvisascheduling.com', 'usvisascheduling.com', 'atlasauth.b2clogin.com'].includes(location.hostname)) {
     return [url, '', '', false, false, 0, false];

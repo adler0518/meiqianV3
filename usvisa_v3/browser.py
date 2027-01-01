@@ -237,7 +237,7 @@ class Page:
     def real_click(self, selector: str, timeout: float = 5.0) -> bool:
         self._check_guard()
         deadline = self._mono() + min(5.0, max(0.2, timeout))
-        rect_script = r"""(() => {
+        rect_script = r"""return (() => {
 const el = document.querySelector(arguments[0]);
 if (!el) return null;
 const visible = el.getClientRects().length && !el.closest('[hidden],[inert],[aria-hidden=true]') &&
@@ -299,7 +299,7 @@ return {x: r.left + r.width / 2, y: r.top + r.height / 2};
             pass
 
     def doc_identity(self) -> dict | None:
-        script = r"""(() => ({nonce: window.__usvisaV3DocNonce || null,
+        script = r"""return (() => ({nonce: window.__usvisaV3DocNonce || null,
                           time_origin: performance.timeOrigin,
                           url: location.href}))()"""
         value = self.run_js_raw(script, timeout=2.0)
@@ -310,7 +310,7 @@ return {x: r.left + r.width / 2, y: r.top + r.height / 2};
 
     def _mark_document(self) -> dict:
         nonce = uuid.uuid4().hex
-        script = r"""(() => {
+        script = r"""return (() => {
 window.__usvisaV3DocNonce = arguments[0];
 return {nonce: window.__usvisaV3DocNonce, time_origin: performance.timeOrigin, url: location.href};
 })()"""

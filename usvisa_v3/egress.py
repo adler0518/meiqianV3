@@ -54,16 +54,18 @@ def _parse_date(value: str | None) -> float | None:
         return None
 
 
-def probe_egress(port: int, *, mono=time.monotonic, session_factory=None, timeout=STARTUP_TIMEOUT) -> EgressSample:
+def probe_egress(port: int, *, mono=time.monotonic, session_factory=None, timeout=STARTUP_TIMEOUT,
+                 session=None) -> EgressSample:
     started = mono()
     wall_now = time.time()
-    session = None
+    close_session = session is None
     try:
-        if session_factory is not None:
-            session = session_factory()
-        else:
-            session = requests.Session()
-            session.trust_env = False
+        if session is None:
+            if session_factory is not None:
+                session = session_factory()
+            else:
+                session = requests.Session()
+                session.trust_env = False
         proxy = f"http://127.0.0.1:{int(port)}"
         response = session.get(TRACE_URL, proxies={"https": proxy}, timeout=timeout, allow_redirects=False)
         received = mono()
@@ -84,7 +86,7 @@ def probe_egress(port: int, *, mono=time.monotonic, session_factory=None, timeou
         received = mono()
         return EgressSample(False, None, None, None, started, received, received - started, type(exc).__name__, wall_now)
     finally:
-        if session is not None:
+        if session is not None and close_session:
             try:
                 session.close()
             except Exception:
@@ -122,26 +124,46 @@ class StartupEgressError(RuntimeError):
 
 def startup_check(relay, expected_ip: str | None, lifetime_minutes: int = 30, *,
                   probe=probe_egress, sleep=time.sleep, mono=time.monotonic) -> StartupEgress:
-    first = probe(relay.port)
-    if not first.ok:
-        raise StartupEgressError(f"出口第一次采样失败: {first.error}")
-    session_start = first.started_mono
-    relay.set_lease(session_start + float(lifetime_minutes) * 60.0)
-    # 第二采样至少间隔 1 秒（按采样开始时刻）；有界等待避免注入时钟不前进时死循环
-    deadline = first.started_mono + 1.0
-    for _ in range(20):
-        remaining = deadline - mono()
-        if remaining <= 0:
-            break
-        sleep(min(0.1, remaining))
-    second = probe(relay.port)
-    if not second.ok:
-        raise StartupEgressError(f"出口第二次采样失败: {second.error}")
-    if first.ip != second.ip:
-        raise StartupEgressError("两次出口采样 IP 不一致")
-    if expected_ip and first.ip != expected_ip:
-        raise StartupEgressError("出口 IP 与 expected_ip 不符")
-    return StartupEgress(first.ip or "", expected_ip or first.ip or "", first.country, (first, second), session_start)
+    shared = None
+    if probe is probe_egress:
+        # 两次采样复用同一条 keep-alive 连接：冷连接的代理 CONNECT/TLS 握手往往
+        # 使 RTT 超过 uncertainty<=1.5s 门槛；复用后单次请求 RTT 明显更低，
+        # 且仍保证两次采样都经同一代理、间隔 >=1s。
+        shared = requests.Session()
+        shared.trust_env = False
+
+        def probe_once():
+            return probe_egress(relay.port, mono=mono, session=shared)
+    else:
+        def probe_once():
+            return probe(relay.port)
+    try:
+        first = probe_once()
+        if not first.ok:
+            raise StartupEgressError(f"出口第一次采样失败: {first.error}")
+        session_start = first.started_mono
+        relay.set_lease(session_start + float(lifetime_minutes) * 60.0)
+        # 第二采样至少间隔 1 秒（按采样开始时刻）；有界等待避免注入时钟不前进时死循环
+        deadline = first.started_mono + 1.0
+        for _ in range(20):
+            remaining = deadline - mono()
+            if remaining <= 0:
+                break
+            sleep(min(0.1, remaining))
+        second = probe_once()
+        if not second.ok:
+            raise StartupEgressError(f"出口第二次采样失败: {second.error}")
+        if first.ip != second.ip:
+            raise StartupEgressError("两次出口采样 IP 不一致")
+        if expected_ip and first.ip != expected_ip:
+            raise StartupEgressError("出口 IP 与 expected_ip 不符")
+        return StartupEgress(first.ip or "", expected_ip or first.ip or "", first.country, (first, second), session_start)
+    finally:
+        if shared is not None:
+            try:
+                shared.close()
+            except Exception:
+                pass
 
 
 class EgressMonitor(threading.Thread):

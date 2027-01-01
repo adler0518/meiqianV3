@@ -8,13 +8,15 @@ WORKER_COMMANDS = {"ack", "recheck", "start", "exit"}
 
 
 class InputPort:
-    def __init__(self, mode: str, on_command, *, stream=None, log_fn=None, start: bool = True):
+    def __init__(self, mode: str, on_command, *, stream=None, log_fn=None, start: bool = True,
+                 ignore_eof: bool = False):
         if mode not in {"single", "worker"}:
             raise ValueError("mode 仅支持 single 或 worker")
         self.mode = mode
         self.on_command = on_command
         self.stream = stream if stream is not None else sys.stdin
         self.log = log_fn or (lambda level, message: None)
+        self.ignore_eof = bool(ignore_eof)
         self._stop = threading.Event()
         self._thread = None
         if start:
@@ -26,7 +28,7 @@ class InputPort:
             while not self._stop.is_set():
                 line = self.stream.readline()
                 if line == "":
-                    if self.mode == "worker":
+                    if self.mode == "worker" and not self.ignore_eof:
                         self._dispatch("exit", eof=True)
                     return
                 text = line.strip()
@@ -41,7 +43,7 @@ class InputPort:
                     self._dispatch("enter")
         except Exception as exc:
             self.log("WARNING", f"stdin 读取结束: {type(exc).__name__}")
-            if self.mode == "worker":
+            if self.mode == "worker" and not self.ignore_eof:
                 self._dispatch("exit", eof=True)
 
     def _dispatch(self, command: str, *, eof: bool = False) -> None:

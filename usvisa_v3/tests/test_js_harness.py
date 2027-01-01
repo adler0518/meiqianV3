@@ -499,6 +499,19 @@ class JsHarnessTests(unittest.TestCase):
         kba_err = self.h.login("kba_error.html", action="inspect")
         self.assertTrue(kba_err["kba_error"])
 
+    def test_login_challenge_403_nav_status_stays_challenge(self):
+        # Cloudflare 挑战页的导航响应常为 403：挑战信号优先于状态码，不应误判为 blocked
+        self.h.open("challenge.html", "/zh-CN/SignIn")
+        self.h.eval_on_page("performance.getEntriesByType = () => [{responseStatus: 403}]")
+        res = self.h.login("challenge.html", action="inspect", reload=False)
+        self.assertEqual(res["kind"], "cf_challenge")
+        self.assertFalse(res["blocked"])
+        # 真正 blocked 页面在 403 下仍为 blocked
+        self.h.open("blocked.html", "/zh-CN/SignIn")
+        self.h.eval_on_page("performance.getEntriesByType = () => [{responseStatus: 403}]")
+        res = self.h.login("blocked.html", action="inspect", reload=False)
+        self.assertEqual(res["kind"], "blocked")
+
     def test_login_home_vs_public_landing(self):
         auth = self.h.login("home_auth.html", action="inspect", path="/zh-CN/")
         self.assertEqual(auth["kind"], "home")

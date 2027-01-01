@@ -400,6 +400,14 @@ class InputPortTests(unittest.TestCase):
         port._run()
         self.assertEqual(calls, [("exit", True)])
 
+    def test_worker_ignore_eof_does_not_dispatch_exit(self):
+        import io
+        calls = []
+        port = InputPort("worker", lambda cmd, eof=False: calls.append((cmd, eof)),
+                         stream=io.StringIO("ack\n"), start=False, ignore_eof=True)
+        port._run()
+        self.assertEqual(calls, [("ack", False)])
+
     def test_invalid_mode_and_stop(self):
         with self.assertRaises(ValueError):
             InputPort("bad", lambda c, eof=False: None, start=False)
