@@ -598,6 +598,58 @@ class ManualTests(unittest.TestCase):
         self.assertEqual(p.kind, "manual")
         self.assertEqual(self.page.calendar_results, [])
 
+    def test_challenge_url_reload_logged_without_js(self):
+        class _RawTab:
+            def __init__(self, url, title):
+                self.url = url
+                self.title = title
+
+        class _FailIfCalledLM:
+            def inspect(self):
+                raise AssertionError("should not inject JS during active CF challenge")
+
+        logs = []
+        events = []
+        ctrl = self._make_controller()
+        ctrl._log = lambda level, msg: logs.append((level, msg))
+        ctrl._event = lambda kind, data: events.append((kind, data))
+        self.page.raw = _RawTab("https://www.usvisascheduling.com/zh-CN/SignIn", "Just a moment...")
+        ctrl.enter("cf_challenge", "Cloudflare 安全验证")
+        logs.clear()
+        events.clear()
+
+        # Same URL -> stays manual, no reload logged, no JS injected
+        p = ctrl.poll(login_machine=_FailIfCalledLM())
+        self.assertEqual(p.kind, "manual")
+        self.assertEqual(ctrl.challenge_reloads, 0)
+        self.assertEqual(logs, [])
+
+        # First Cloudflare redirect with __cf_chl_rt_tk -> INFO log
+        self.page.raw.url = "https://www.usvisascheduling.com/zh-CN/SignIn?__cf_chl_rt_tk=tok1"
+        p = ctrl.poll(login_machine=_FailIfCalledLM())
+        self.assertEqual(p.kind, "manual")
+        self.assertEqual(ctrl.challenge_reloads, 1)
+        self.assertEqual(logs[-1][0], "INFO")
+        self.assertIn("第 1 次", logs[-1][1])
+        self.assertEqual(events[-1][0], "manual_challenge_reload")
+
+        # Second reload -> INFO log (below threshold 3)
+        self.page.raw.url = "https://www.usvisascheduling.com/zh-CN/SignIn?__cf_chl_rt_tk=tok2"
+        p = ctrl.poll(login_machine=_FailIfCalledLM())
+        self.assertEqual(p.kind, "manual")
+        self.assertEqual(ctrl.challenge_reloads, 2)
+        self.assertEqual(logs[-1][0], "INFO")
+        self.assertIn("第 2 次", logs[-1][1])
+
+        # Third reload -> WARNING suggesting IP / environment check
+        self.page.raw.url = "https://www.usvisascheduling.com/zh-CN/SignIn?__cf_chl_rt_tk=tok3"
+        p = ctrl.poll(login_machine=_FailIfCalledLM())
+        self.assertEqual(p.kind, "manual")
+        self.assertEqual(ctrl.challenge_reloads, 3)
+        self.assertEqual(logs[-1][0], "WARNING")
+        self.assertIn("第 3 次", logs[-1][1])
+        self.assertIn("换新 IP", logs[-1][1])
+
     def test_manual_kind_from_login_sample(self):
         self.assertIsNone(manual_kind_from_login_sample(None))
         self.assertEqual(manual_kind_from_login_sample({"kind": "cf_challenge"}), "cf_challenge")

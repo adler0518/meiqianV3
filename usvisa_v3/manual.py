@@ -83,6 +83,8 @@ class ManualController:
         self.since_mono: float | None = None
         self.since_iso: str | None = None
         self._front_done = False
+        self._last_challenge_url: str = ""
+        self.challenge_reloads: int = 0
 
     def _emit(self, kind: str, data: dict | None = None) -> None:
         if self._event is not None:
@@ -119,6 +121,27 @@ class ManualController:
         self.since_mono = self._mono()
         self.since_iso = iso_local()
         self._front_done = False
+        self._last_challenge_url = ""
+        self.challenge_reloads = 0
+        stop_watch = getattr(self.page, "stop_cf_network_watch", None)
+        if callable(stop_watch):
+            try:
+                stop_watch()
+            except Exception:
+                pass
+        raw = getattr(self.page, "raw_page", None) or getattr(self.page, "raw", None)
+        if raw is not None:
+            try:
+                self._last_challenge_url = str(getattr(raw, "url", "") or "").strip()
+            except Exception:
+                self._last_challenge_url = ""
+        if reason in {"cf_challenge", "first_screen_challenge", "challenge", "site_challenge"}:
+            watch_fn = getattr(self.page, "start_cf_network_watch", None)
+            if callable(watch_fn):
+                try:
+                    watch_fn(self._log)
+                except Exception:
+                    pass
         countdown = self.countdown_text(release)
         # 告警/通知消息不含倒计时：重复提醒引用同一份消息，倒计时若不刷新会误导；
         # 实时倒计时由 status.detail 每秒刷新，管理台可见。
@@ -186,6 +209,14 @@ class ManualController:
         self.since_mono = None
         self.since_iso = None
         self._front_done = False
+        self._last_challenge_url = ""
+        self.challenge_reloads = 0
+        stop_watch = getattr(self.page, "stop_cf_network_watch", None)
+        if callable(stop_watch):
+            try:
+                stop_watch()
+            except Exception:
+                pass
         if self.alerts is not None and event_id:
             try:
                 self.alerts.resolve_event(event_id)
@@ -193,13 +224,67 @@ class ManualController:
                 pass
         self._emit("manual_resumed", {"event_id": event_id})
 
+    @staticmethod
+    def _short_url(url: str) -> str:
+        text = str(url or "").strip()
+        if len(text) <= 88:
+            return text
+        return text[:76] + "…" + text[-8:]
+
+    def _observe_challenge_url(self, raw) -> None:
+        """只读 CDP URL 元数据，区分 Cloudflare 通过跳转与验证失败重刷。"""
+        try:
+            url = str(getattr(raw, "url", "") or "").strip()
+        except Exception:
+            return
+        if not url:
+            return
+        if not self._last_challenge_url:
+            self._last_challenge_url = url
+            return
+        if url == self._last_challenge_url:
+            return
+        self._last_challenge_url = url
+        short = self._short_url(url)
+        if "atlasauth.b2clogin.com" in url:
+            if self._log is not None:
+                try:
+                    self._log("INFO", "Cloudflare 验证已通过，已跳转至登录认证页（atlasauth.b2clogin.com）")
+                except Exception:
+                    pass
+            return
+        if "__cf_chl_tk=" in url and "__cf_chl_rt_tk=" not in url:
+            if self._log is not None:
+                try:
+                    self._log("INFO", "Cloudflare 验证已通过，正在跳转登录页…")
+                except Exception:
+                    pass
+            return
+        if "__cf_chl_rt_tk=" not in url:
+            return
+        self.challenge_reloads += 1
+        self._emit("manual_challenge_reload", {"count": self.challenge_reloads, "url": short})
+        if self._log is not None:
+            try:
+                if self.challenge_reloads >= 3:
+                    self._log(
+                        "WARNING",
+                        f"检测到 Cloudflare 验证未通过并自动重刷（第 {self.challenge_reloads} 次）：{short}；"
+                        "当前出口 IP 或浏览器环境可能被风控拦截，建议停止后重新开始换新 IP",
+                    )
+                else:
+                    self._log("INFO", f"检测到 Cloudflare 验证页自动重刷（第 {self.challenge_reloads} 次）：{short}")
+            except Exception:
+                pass
+
     def _challenge_still_active_lightweight(self) -> bool:
-        """在 Cloudflare/安全验证页等待人工通过期间，仅读取页面标题元数据，不向页面注入 JS 以免触发 Turnstile 循环。"""
+        """在 Cloudflare/安全验证页等待人工通过期间，仅读取页面标题与 URL 元数据，不向页面注入 JS 以免触发 Turnstile 循环。"""
         if not self.active or self.reason not in {"cf_challenge", "first_screen_challenge", "challenge", "site_challenge"}:
             return False
-        raw = getattr(self.page, "raw", None)
+        raw = getattr(self.page, "raw_page", None) or getattr(self.page, "raw", None)
         if raw is None:
             return False
+        self._observe_challenge_url(raw)
         try:
             title = str(getattr(raw, "title", "") or "").strip().lower()
         except Exception:

@@ -466,7 +466,12 @@ def load_config(config_path, secrets_path, workdir, instance_id: str = "default"
     if probe_passed(p4):
         obs = p4.get("observations") or {}
         if isinstance(obs.get("portal_templates"), dict):
-            templates = obs["portal_templates"]
+            templates = dict(obs["portal_templates"])
+    raw_templates = raw.get("portal_templates")
+    if isinstance(raw_templates, dict):
+        for k, v in raw_templates.items():
+            if k not in templates:
+                templates[k] = v
     warnings = build_probe_warnings(probes, templates)
 
     return Config(

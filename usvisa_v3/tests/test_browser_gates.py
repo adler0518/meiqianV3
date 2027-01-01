@@ -121,7 +121,8 @@ class NavWhitelistTests(unittest.TestCase):
         # --disable-blink-features=AutomationControlled 已被新版 Chrome 移除，继续携带会显示
         # “不受支持的命令行标记”黄条（暴露自动化痕迹），因此不再加入启动参数
         self.assertNotIn("--disable-blink-features=AutomationControlled", CHROME_ARGS)
-        self.assertIn("--disable-quic", CHROME_ARGS)
+        self.assertNotIn("--disable-quic", CHROME_ARGS)
+        self.assertIn("--disable-features=Translate", CHROME_ARGS)
         self.assertTrue(find_chrome() is None or isinstance(find_chrome(), str))
 
 
@@ -135,7 +136,8 @@ class ChromeOptionsTests(unittest.TestCase):
             self.assertIn("--lang=zh-CN", args)
             self.assertIn("--no-first-run", args)
             self.assertIn("--disable-background-networking", args)
-            self.assertIn("--disable-quic", args)
+            self.assertNotIn("--disable-quic", args)
+            self.assertIn("--disable-features=Translate", args)
             self.assertNotIn("--headless", args)
             self.assertFalse(bool(opts.is_headless))
             self.assertIn(f"--user-data-dir={tmp}", args)

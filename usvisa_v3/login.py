@@ -85,6 +85,7 @@ class LoginMachine:
         self._kba_redraw_used = False
         self._loading_since: float | None = None
         self._last_sample: dict | None = None
+        self._wait_source: str = ""
 
     def _now(self) -> float:
         import time
@@ -174,8 +175,15 @@ class LoginMachine:
                 if self.wait_started_mono is not None and now - self.wait_started_mono > LOGIN_WAIT_SECONDS:
                     return LoginDecision(self._pause("login_stalled", "登录后仍停留在登录表单"), sample)
                 return LoginDecision(LoginOutcome("wait", detail="等待登录结果"), sample)
+            if kind == "kba" and self._wait_source == "kba":
+                if sample.get("kba_error"):
+                    return LoginDecision(self._pause("kba_rejected", "安全答案被拒绝"), sample)
+                if self.wait_started_mono is not None and now - self.wait_started_mono > LOGIN_WAIT_SECONDS:
+                    return LoginDecision(self._pause("login_stalled", "安全答案提交后 30 秒无进展"), sample)
+                return LoginDecision(LoginOutcome("wait", detail="等待安全答案结果"), sample)
             # 已进入 KBA/条款/验证码/首页/日历/落地页等：重新分派
             self.phase = "dispatch"
+            self._wait_source = ""
             outcome = self._dispatch(sample, now)
             return LoginDecision(outcome, sample)
         if self.phase.startswith("terms"):
@@ -263,6 +271,7 @@ class LoginMachine:
             return self._manual("cf_challenge", "官网正在进行安全验证，需要人工完成")
         if kind == "clicked":
             self.phase = "wait_login"
+            self._wait_source = "login_form"
             self.wait_started_mono = now
             self._log_info("登录操作结果：已提交账号密码，等待站点响应")
             return LoginOutcome("wait", detail="已提交账号，等待登录")
@@ -305,6 +314,7 @@ class LoginMachine:
         if kind == "clicked":
             self._kba_redraw_used = False
             self.phase = "wait_login"
+            self._wait_source = "kba"
             self.wait_started_mono = now
             self._log_info("登录操作结果：已提交安全答案，等待站点响应")
             return LoginOutcome("wait", detail="已提交安全答案，等待登录")

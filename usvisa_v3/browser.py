@@ -28,9 +28,29 @@ CHROME_ARGS = (
     "--disable-component-update",
     "--disable-sync",
     "--disable-breakpad",
-    "--disable-quic",
     "--disable-features=Translate",
 )
+COUNTRY_TIMEZONE = {
+    "US": "America/New_York",
+    "CA": "America/Toronto",
+    "GB": "Europe/London",
+    "UK": "Europe/London",
+    "DE": "Europe/Berlin",
+    "FR": "Europe/Paris",
+    "NL": "Europe/Amsterdam",
+    "HK": "Asia/Hong_Kong",
+    "SG": "Asia/Singapore",
+    "JP": "Asia/Tokyo",
+    "KR": "Asia/Seoul",
+    "TW": "Asia/Taipei",
+    "AU": "Australia/Sydney",
+    "CN": "Asia/Shanghai",
+}
+
+
+def timezone_for_country(country: str | None) -> str | None:
+    code = str(country or "").strip().upper()
+    return COUNTRY_TIMEZONE.get(code)
 DEFAULT_CHROME_BIN = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
 CALENDAR_TERMINAL_KINDS = {
     "calendar", "empty", "confirmation", "unverified_confirmation", "wrong_group",
@@ -193,6 +213,96 @@ class Page:
         self._mono = mono
         self._sleep = sleep
         self._last_error: str | None = None
+        self._applied_timezone: str | None = None
+        self._cf_net_requests: dict[str, str] = {}
+        self._cf_net_watching = False
+
+    def apply_timezone(self, country: str | None) -> str | None:
+        """页面加载前通过 CDP Emulation.setTimezoneOverride 对齐出口地区时区（零 JS 注入）。"""
+        tz = timezone_for_country(country)
+        if not tz or self.raw_page is None:
+            return None
+        run_cdp = getattr(self.raw_page, "run_cdp", None)
+        if not callable(run_cdp):
+            return None
+        try:
+            run_cdp("Emulation.setTimezoneOverride", timezoneId=tz)
+            self._applied_timezone = tz
+            return tz
+        except Exception:
+            return None
+
+    def env_fingerprint(self) -> dict:
+        """通过 CDP Browser.getVersion 读取浏览器版本与 UA（零 JS 注入）。"""
+        info = {"product": "", "user_agent": "", "timezone": self._applied_timezone or ""}
+        if self.raw_page is None:
+            return info
+        run_cdp = getattr(self.raw_page, "run_cdp", None)
+        if callable(run_cdp):
+            try:
+                ver = run_cdp("Browser.getVersion") or {}
+                if isinstance(ver, dict):
+                    info["product"] = str(ver.get("product") or "")
+                    info["user_agent"] = str(ver.get("userAgent") or "")
+            except Exception:
+                pass
+        return info
+
+    def start_cf_network_watch(self, log_fn=None) -> bool:
+        """通过 CDP Network 事件只读监听 challenges.cloudflare.com 加载失败（零 JS 注入）。"""
+        if self._cf_net_watching or self.raw_page is None or log_fn is None:
+            return False
+        driver = getattr(self.raw_page, "_driver", None)
+        run_cdp = getattr(self.raw_page, "run_cdp", None)
+        if driver is None or not callable(getattr(driver, "set_callback", None)) or not callable(run_cdp):
+            return False
+        try:
+            run_cdp("Network.enable")
+        except Exception:
+            return False
+        self._cf_net_requests.clear()
+
+        def _on_req(**kwargs):
+            rid = str(kwargs.get("requestId") or "")
+            url = str((kwargs.get("request") or {}).get("url") or "")
+            if rid and ("challenges.cloudflare.com" in url or "usvisascheduling.com" in url):
+                self._cf_net_requests[rid] = url
+
+        def _on_failed(**kwargs):
+            rid = str(kwargs.get("requestId") or "")
+            url = self._cf_net_requests.pop(rid, "")
+            if not url:
+                return
+            err = str(kwargs.get("errorText") or "unknown")
+            canceled = bool(kwargs.get("canceled"))
+            if canceled:
+                return
+            short = url if len(url) <= 80 else (url[:70] + "…" + url[-6:])
+            try:
+                log_fn("WARNING", f"CF/站点网络请求失败：{err}（{short}）")
+            except Exception:
+                pass
+
+        try:
+            driver.set_callback("Network.requestWillBeSent", _on_req)
+            driver.set_callback("Network.loadingFailed", _on_failed)
+            self._cf_net_watching = True
+            return True
+        except Exception:
+            return False
+
+    def stop_cf_network_watch(self) -> None:
+        if not self._cf_net_watching or self.raw_page is None:
+            return
+        self._cf_net_watching = False
+        self._cf_net_requests.clear()
+        driver = getattr(self.raw_page, "_driver", None)
+        if driver is not None and callable(getattr(driver, "set_callback", None)):
+            try:
+                driver.set_callback("Network.requestWillBeSent", None)
+                driver.set_callback("Network.loadingFailed", None)
+            except Exception:
+                pass
 
     # ---- 基础 JS 接口 ----
     def run_js_raw(self, script: str, *args, timeout: float = 5.0):

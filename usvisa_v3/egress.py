@@ -294,8 +294,11 @@ class EgressMonitor(threading.Thread):
                     self.poll_once(now)
                     continue
                 if now >= self._next_poll:
-                    self.poll_once(now)
-                    self._next_poll = now + self._interval
+                    res = self.poll_once(now)
+                    if res.error and res.breaker is None:
+                        self._next_poll = self._mono() + min(3.0, self._interval)
+                    else:
+                        self._next_poll = self._mono() + self._interval
             except Exception:
                 pass
             self._stop_event.wait(0.5)

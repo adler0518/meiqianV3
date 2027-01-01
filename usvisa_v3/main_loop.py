@@ -1351,6 +1351,26 @@ class InstanceRunner:
             except Exception:
                 pass
         self._stage(f"启动自检：Chrome 浏览器已启动（PID {getattr(session, 'pid', None)}）")
+        applied_tz = None
+        apply_tz = getattr(self._page, "apply_timezone", None)
+        if callable(apply_tz):
+            try:
+                applied_tz = apply_tz(country or cfg.proxy.country)
+            except Exception:
+                applied_tz = None
+        fp_fn = getattr(self._page, "env_fingerprint", None)
+        fp = {}
+        if callable(fp_fn):
+            try:
+                fp = fp_fn() or {}
+            except Exception:
+                fp = {}
+        product = fp.get("product") or "Chrome"
+        tz_text = applied_tz or fp.get("timezone") or "系统默认"
+        self._emit(
+            "INFO",
+            f"环境指纹：{product}，时区={tz_text}，语言=zh-CN，出口 IP={initial_ip}（{country or '未知'}），时钟不确定度=±{uncertainty_ms:.0f}ms",
+        )
 
         scheduler_factory = deps.scheduler_factory or _resolve("Scheduler")
         scheduler = scheduler_factory(
@@ -2612,7 +2632,8 @@ class InstanceRunner:
                         self._manual.refresh_message(release=ctx.get("release"))
                     except Exception:
                         pass
-                has_real_browser = getattr(self._page, "raw", None) is not None
+                has_real_browser = (getattr(self._page, "raw_page", None) is not None
+                                    or getattr(self._page, "raw", None) is not None)
                 sleep_sec = max(2.0, float(self.deps.pause_sleep)) if (has_real_browser and reason in challenge_group) else self.deps.pause_sleep
                 # CF 挑战长时间不通过提示：循环过久说明该出口 IP 可能被 CF 针对，
                 # 提示用户停止后重新开始换 IP（仅提示，不自动操作）
