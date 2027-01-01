@@ -53,6 +53,22 @@ STATE_LABELS = {
     "STOPPED": "已停止",
 }
 
+EXIT_REASON_LABELS = {
+    "sigint": "手动停止",
+    "stop_requested": "手动停止",
+    "stdin_eof": "控制台已退出",
+    "budget_expired": "预算到期",
+    "egress_stale": "代理出口异常",
+    "egress_relay_stopped": "代理 Relay 已停止",
+    "egress_ip_mismatch": "代理出口 IP 变化",
+    "egress_unavailable": "代理不可用",
+    "system_sleep": "系统睡眠",
+    "login_stalled": "登录停滞",
+    "blocked": "被站点拦截",
+    "self_check_failed": "启动自检失败",
+    "launcher_fail_all": "预检失败",
+}
+
 PART_LABELS = {"morning": "上午", "afternoon": "下午"}
 TIME_RANGE_RE = re.compile(r"^([01]\d|2[0-3]):[0-5]\d-([01]\d|2[0-3]):[0-5]\d$")
 
@@ -423,6 +439,12 @@ class RealAdminStore:
         run_detail = str(sd.get("detail") or "").strip()
         if entry.get("load_error"):
             detail = f"配置读取异常：{entry['load_error']}"
+        elif run_state in {"STOPPED", "PAUSED", "DONE"} and not worker_running:
+            # 停止/暂停后 status.json 的 detail 仍是停止前的残留（如旧倒计时），
+            # 改用退出原因展示，避免误导
+            exit_reason = str(sd.get("exit_reason") or sd.get("pause_reason") or "").strip()
+            label = EXIT_REASON_LABELS.get(exit_reason, exit_reason or "未知")
+            detail = f"已停止（原因：{label}）" if run_state == "STOPPED" else f"已暂停（原因：{label}）"
         elif run_detail:
             detail = run_detail
         elif worker_running:
@@ -1173,12 +1195,12 @@ function addMemberRow(target, member) {
 }
 function manualReasonText(reason) {
   const map = {
-    cf_challenge: '等待人工完成 Cloudflare 人机验证（请在浏览器窗口操作）',
-    first_screen_challenge: '等待人工完成首屏安全验证',
-    atlas_captcha: '等待人工输入图形验证码',
-    email_otp: '等待人工输入邮箱验证码',
-    challenge: '等待人工完成安全验证',
-    site_challenge: '等待人工完成站点安全验证',
+    cf_challenge: '请完成 Cloudflare 人机验证（请在浏览器窗口操作）',
+    first_screen_challenge: '请完成首屏安全验证',
+    atlas_captcha: '请输入图形验证码',
+    email_otp: '请输入邮箱验证码',
+    challenge: '请完成安全验证',
+    site_challenge: '请完成站点安全验证',
     access: '页面访问受限，请人工确认'
   };
   return map[reason] || reason;
@@ -1273,7 +1295,7 @@ function renderControlSection(order) {
   const showManual = Boolean(order.worker_running && (order.manual_reason || order.status === 'MANUAL_WAIT' || order.status === 'PAUSED' || order.status === 'WAITING_START'));
   addLive('实时状态', order.detail || '');
   addLive('浏览器', order.chrome_running ? `运行中（PID ${order.chrome_pid}）` : '未运行');
-  addLive('代理出口', order.egress_ip ? `${order.egress_ip}（${order.egress_country || '未知'}）${order.egress_state === 'verified' ? ' · 已验证' : ''}` : '未申请');
+  addLive('代理出口', order.worker_running ? (order.egress_ip ? `${order.egress_ip}（${order.egress_country || '未知'}）${order.egress_state === 'verified' ? ' · 已验证' : ''}` : '未申请') : '—');
   addLive('本地 Relay', order.relay_alive ? '运行中' : '未运行');
   if (showManual && order.manual_reason) addLive('人工验证', manualReasonText(order.manual_reason));
   if (order.clock_uncertainty_ms !== null && order.clock_uncertainty_ms !== undefined) {
@@ -1285,7 +1307,7 @@ function renderControlSection(order) {
   if (showManual) {
     let alertText = '';
     if (order.manual_reason) {
-      alertText = `⚠️ 等待人工操作：${manualReasonText(order.manual_reason)}（请在打开的 Chrome 浏览器窗口完成，完成后程序会自动继续）`;
+      alertText = `⚠️ 等待人工操作：${manualReasonText(order.manual_reason)}；完成后程序会自动继续`;
     } else if (order.status === 'PAUSED') {
       alertText = `⚠️ 程序已暂停，等待人工确认：${order.detail || '请查看下方运行日志'}`;
     } else if (order.status === 'WAITING_START') {

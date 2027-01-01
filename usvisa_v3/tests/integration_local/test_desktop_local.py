@@ -163,9 +163,10 @@ class ChromeOptionsSnapshotTests(_TempCase):
             "--usvisa-v3", "--window-size=1440,900", "--lang=zh-CN", "--no-first-run",
             "--no-default-browser-check", "--disable-background-networking",
             "--disable-component-update", "--disable-sync", "--disable-breakpad",
-            "--disable-blink-features=AutomationControlled", "--disable-quic",
+            "--disable-quic",
         ):
             self.assertIn(expected, args)
+        self.assertNotIn("--disable-blink-features=AutomationControlled", args)
         self.assertFalse(any("--headless" in arg for arg in args))
         self.assertEqual(opts.load_mode, "none")
         self.assertEqual(opts.timeouts, {"base": 5, "page_load": 20, "script": 5})

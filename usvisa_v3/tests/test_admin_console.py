@@ -378,6 +378,35 @@ class RealStoreTests(unittest.TestCase):
                 self.assertFalse(any("重复提醒" in line for line in order["worker_log_tail"]))
                 self.assertFalse(any("Chrome 不可用" in line for line in order["worker_log_tail"]))
 
+    def test_public_stopped_detail_uses_exit_reason_not_stale_detail(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            with _instance(tmp_path) as (master, _config, _secrets):
+                run_dir = tmp_path / "instances" / "gj_shanghai" / "runs" / "20260101-000000"
+                run_dir.mkdir(parents=True)
+                # 停止后 status.json 的 detail 仍是停止前的残留倒计时，不应直接展示
+                (run_dir / "status.json").write_text(json.dumps({
+                    "version": 1, "run_id": "20260101-000000", "instance_id": "gj_shanghai",
+                    "pid": 43210, "state": "STOPPED", "exit_code": 2, "exit_reason": "sigint",
+                    "detail": "Cloudflare 安全验证（距下次放号还有 4673 分 48 秒）",
+                    "chrome_running": False, "relay_alive": False,
+                    "egress_ip": "67.165.3.123", "egress_country": "US", "egress_state": "verified",
+                }, ensure_ascii=False), encoding="utf-8")
+                store = ac.RealAdminStore(master)
+                order = store.snapshot()[0]
+                self.assertEqual(order["status"], "STOPPED")
+                self.assertFalse(order["worker_running"])
+                self.assertEqual(order["detail"], "已停止（原因：手动停止）")
+                self.assertNotIn("4673", order["detail"])
+                # 未知原因原样展示
+                (run_dir / "status.json").write_text(json.dumps({
+                    "version": 1, "run_id": "20260101-000000", "instance_id": "gj_shanghai",
+                    "pid": 43210, "state": "STOPPED", "exit_code": 1, "exit_reason": "weird_reason",
+                    "detail": "旧倒计时残留",
+                }, ensure_ascii=False), encoding="utf-8")
+                order2 = ac.RealAdminStore(master).snapshot()[0]
+                self.assertEqual(order2["detail"], "已停止（原因：weird_reason）")
+
     def test_status_process_alive_checks_pid_and_create_time(self):
         import psutil
         me = psutil.Process()

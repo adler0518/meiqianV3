@@ -28,7 +28,6 @@ CHROME_ARGS = (
     "--disable-component-update",
     "--disable-sync",
     "--disable-breakpad",
-    "--disable-blink-features=AutomationControlled",
     "--disable-quic",
     "--disable-features=Translate",
 )

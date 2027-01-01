@@ -353,6 +353,10 @@ class InstanceRunner:
         self._watch_started = False
         self._progress_key = None
         self._progress_since_mono = None
+        self._watch_start_mono = None
+        self._watch_heartbeat_last = None
+        self._cf_loop_since_mono = None
+        self._cf_loop_last_warn = None
         self._missed_releases: list[dict] = []
         self._missed_keys: set[str] = set()
         self._missed_release_at = None
@@ -1852,6 +1856,8 @@ class InstanceRunner:
     def _step_watch(self, ctx):
         self._progress_key = None
         self._progress_since_mono = None
+        self._watch_start_mono = self._mono()
+        self._watch_heartbeat_last = None
         if self._status is not None:
             self._status.set_state("WATCH", step="watch", detail="守候中",
                                    manual_since=None, manual_reason=None)
@@ -1941,6 +1947,12 @@ class InstanceRunner:
                 if self._status is not None:
                     self._status.update(step="watch", detail=wait_text)
                 self._step_once(f"watch_wait:{reason}", f"守候等待：{wait_text}")
+                # 低频心跳：无论状态是否变化，每 5 分钟输出一条，便于事后核对
+                # 守候期间的状态与耗时（发现流程停滞或检查性能问题）
+                if self._watch_heartbeat_last is None or now - self._watch_heartbeat_last >= 300.0:
+                    self._watch_heartbeat_last = now
+                    minutes = int((now - (self._watch_start_mono or now)) // 60)
+                    self._emit("INFO", f"守候心跳（已运行 {minutes} 分钟）：{wait_text}")
                 self._sleep(self.deps.watch_sleep)
                 continue
             if name == "pause":
@@ -2582,11 +2594,17 @@ class InstanceRunner:
                 same_challenge = (self._manual.active
                                   and self._manual.reason in challenge_group
                                   and reason in challenge_group)
-                if self._manual.active and self._manual.reason != reason and not same_challenge:
-                    try:
-                        self._manual.leave()
-                    except Exception:
-                        pass
+                if self._manual.active and self._manual.reason != reason:
+                    if same_challenge:
+                        # 同组挑战细化（如 first_screen_challenge -> cf_challenge）：
+                        # 只更新原因文案，不重新触发告警/通知
+                        self._manual.reason = reason
+                        self._manual.detail = detail or self._manual.reason_text(reason)
+                    else:
+                        try:
+                            self._manual.leave()
+                        except Exception:
+                            pass
                 if not self._manual.active:
                     self._manual.enter(reason, detail, release=ctx.get("release"))
                 else:
@@ -2596,6 +2614,21 @@ class InstanceRunner:
                         pass
                 has_real_browser = getattr(self._page, "raw", None) is not None
                 sleep_sec = max(2.0, float(self.deps.pause_sleep)) if (has_real_browser and reason in challenge_group) else self.deps.pause_sleep
+                # CF 挑战长时间不通过提示：循环过久说明该出口 IP 可能被 CF 针对，
+                # 提示用户停止后重新开始换 IP（仅提示，不自动操作）
+                if reason in challenge_group:
+                    if self._cf_loop_since_mono is None:
+                        self._cf_loop_since_mono = now
+                    elif now - self._cf_loop_since_mono >= 300.0 and (
+                            self._cf_loop_last_warn is None or now - self._cf_loop_last_warn >= 300.0):
+                        self._cf_loop_last_warn = now
+                        minutes = int((now - self._cf_loop_since_mono) // 60)
+                        self._emit("WARNING",
+                                   f"CF 挑战已持续 {minutes} 分钟仍未通过：该出口 IP 可能被 Cloudflare 针对，"
+                                   "建议停止后重新开始以更换出口 IP")
+                else:
+                    self._cf_loop_since_mono = None
+                    self._cf_loop_last_warn = None
                 self._sleep(sleep_sec)
                 continue
             if pk in {"waiting", "access"}:

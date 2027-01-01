@@ -120,7 +120,9 @@ class ManualController:
         self.since_iso = iso_local()
         self._front_done = False
         countdown = self.countdown_text(release)
-        message = f"人工验证：{self.detail}（{countdown}）"
+        # 告警/通知消息不含倒计时：重复提醒引用同一份消息，倒计时若不刷新会误导；
+        # 实时倒计时由 status.detail 每秒刷新，管理台可见。
+        message = f"人工验证：{self.detail}"
         self._bring_front()
         if self.status is not None:
             try:

@@ -54,7 +54,7 @@ class ConfigTestBase(unittest.TestCase):
                 "night_rest": {"enabled": False, "start": "23:00", "end": "07:00"},
             },
             "runtime": {
-                "evidence_retention_days": 30, "alert_repeat_seconds": 30,
+                "evidence_retention_days": 30, "alert_repeat_seconds": 300,
                 "alert_max_repeats": 20, "window_on_exit": "close",
             },
         }
@@ -135,6 +135,11 @@ class ConfigTestBase(unittest.TestCase):
 
 
 class StartScheduleConfigTests(ConfigTestBase):
+    def test_runtime_alert_repeat_defaults(self):
+        # 重复提醒默认降频为 5 分钟（30s 一次太打扰）；不写 runtime 段时取默认值
+        cfg, _, _ = self._load(mutate=lambda raw: raw.pop("runtime", None))
+        self.assertEqual(cfg.runtime.alert_repeat_seconds, 300)
+        self.assertEqual(cfg.runtime.alert_max_repeats, 20)
     def test_start_mode_default_immediate(self):
         cfg, _, _ = self._load()
         self.assertEqual(cfg.pacing.start_mode, "immediate")

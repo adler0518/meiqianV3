@@ -509,7 +509,11 @@ class ManualTests(unittest.TestCase):
         rel = Release(at=datetime(2027, 1, 1, 8, 15, tzinfo=CHINA), post="上海")
         msg = ctrl.enter("cf_challenge", release=rel)
         self.assertIn("人工验证", msg)
-        self.assertIn("距放号（上海 08:15）还有 15 分 0 秒", msg)
+        # 告警/通知消息不再携带倒计时（重复提醒引用同一消息，倒计时不刷新会误导）；
+        # 实时倒计时由 status.detail 携带
+        self.assertNotIn("距放号", msg)
+        state0, fields0 = self.status.states[-1]
+        self.assertEqual(fields0["detail"], f"Cloudflare 安全验证（距放号（上海 08:15）还有 15 分 0 秒）")
         self.assertTrue(ctrl.active)
         self.assertEqual(self.events[-1][0], "manual_entered")
         self.assertTrue(any(c[0] == "bring_to_front" for c in self.page.calls))

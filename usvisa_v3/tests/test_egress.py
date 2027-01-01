@@ -399,6 +399,31 @@ class EgressMonitorTests(unittest.TestCase):
         self.assertEqual(snap2.state, "mismatch")
         self.assertEqual(relay.stopped, 1)
 
+    def test_egress_monitor_ok_heartbeat_log_every_10_probes(self):
+        logs = []
+
+        class FakeEvidence:
+            def log(self, level, message):
+                logs.append((level, message))
+
+        evidence = FakeEvidence()
+        mon = EgressMonitor(FakeLeaseRelay(), None, "203.0.113.5", "203.0.113.5",
+                            threading.Lock(), probe=lambda port: self._ok(received=100.0),
+                            mono=lambda: 100.0, sleep=lambda s: None,
+                            interval=PROBE_INTERVAL, max_age=PROBE_MAX_AGE,
+                            evidence=evidence)
+        for _ in range(9):
+            mon.poll_once(100.0)
+        self.assertEqual(logs, [])
+        mon.poll_once(100.0)
+        self.assertEqual(len(logs), 1)
+        self.assertEqual(logs[0][0], "INFO")
+        self.assertIn("egress_heartbeat", logs[0][1])
+        self.assertIn("avg_rtt_ms=200", logs[0][1])  # 每次 0.2s → 200ms
+        # 第 11 次成功不应立刻再写（重新计数）
+        mon.poll_once(100.0)
+        self.assertEqual(len(logs), 1)
+
     def test_egress_monitor_relay_dead_reasons(self):
         relay = FakeLeaseRelay()
         relay.alive_flag = False

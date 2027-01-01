@@ -184,6 +184,11 @@ class LoginMachine:
         return LoginDecision(LoginOutcome("wait"), None)
 
     def _pause(self, reason: str, detail: str, policy: str = "EXIT_ONLY", level: str = "strong") -> LoginOutcome:
+        if self._log:
+            try:
+                self._log("WARNING", f"登录暂停：{detail}（{reason}）")
+            except Exception:
+                pass
         return LoginOutcome("pause", reason=reason, detail=detail, policy=policy, level=level)
 
     def _manual(self, reason: str, detail: str) -> LoginOutcome:

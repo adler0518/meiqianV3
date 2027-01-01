@@ -13,6 +13,7 @@ PROBE_INTERVAL = 60.0
 PROBE_MAX_AGE = 85.0
 STARTUP_TIMEOUT = (5, 10)
 STARTUP_MAX_ELAPSED = 10.0
+_OK_LOG_EVERY = 10
 
 
 class BreakerError(RuntimeError):
@@ -187,9 +188,20 @@ class EgressMonitor(threading.Thread):
         now = mono()
         self._snapshot = EgressSnapshot(initial_ip, None, expected_ip, now, now + max_age, "verified", None, None)
         self._next_poll = now + interval
+        # 成功探针 RTT 汇总（每 _OK_LOG_EVERY 次输出一条），用于事后发现代理变慢等性能问题
+        self._ok_count = 0
+        self._rtt_total = 0.0
 
     def stop(self) -> None:
         self._stop_event.set()
+
+    def _write_ok_log(self, message: str) -> None:
+        if self._evidence is None:
+            return
+        try:
+            self._evidence.log("INFO", message)
+        except Exception:
+            pass
 
     def snapshot(self) -> EgressSnapshot:
         with self._lock:
@@ -244,6 +256,13 @@ class EgressMonitor(threading.Thread):
             new = EgressSnapshot(sample.ip, sample.country, self.expected_ip, sample.received_mono,
                                  sample.received_mono + self._max_age, "verified", None, None)
             self._set(new)
+            self._ok_count += 1
+            self._rtt_total += float(getattr(sample, "elapsed_s", 0.0) or 0.0)
+            if self._ok_count >= _OK_LOG_EVERY:
+                avg_ms = self._rtt_total / max(1, self._ok_count) * 1000.0
+                self._write_ok_log(f"egress_heartbeat probes={self._ok_count} avg_rtt_ms={avg_ms:.0f}")
+                self._ok_count = 0
+                self._rtt_total = 0.0
             return new
         after = max(now, self._mono()) if now_mono is None else now
         if after > (snap.valid_until_mono or 0):

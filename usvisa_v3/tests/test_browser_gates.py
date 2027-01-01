@@ -118,7 +118,9 @@ class NavWhitelistTests(unittest.TestCase):
     def test_constants(self):
         self.assertIn(OWNER_FLAG, CHROME_ARGS)
         self.assertNotIn("--headless", CHROME_ARGS)
-        self.assertIn("--disable-blink-features=AutomationControlled", CHROME_ARGS)
+        # --disable-blink-features=AutomationControlled 已被新版 Chrome 移除，继续携带会显示
+        # “不受支持的命令行标记”黄条（暴露自动化痕迹），因此不再加入启动参数
+        self.assertNotIn("--disable-blink-features=AutomationControlled", CHROME_ARGS)
         self.assertIn("--disable-quic", CHROME_ARGS)
         self.assertTrue(find_chrome() is None or isinstance(find_chrome(), str))
 

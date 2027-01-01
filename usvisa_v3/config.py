@@ -42,7 +42,8 @@ class Pacing:
 @dataclass(frozen=True)
 class RuntimeSettings:
     evidence_retention_days: int = 30
-    alert_repeat_seconds: int = 30
+    # 重复提醒间隔：30s 一次过于打扰（每轮还带系统通知），默认降频为 5 分钟
+    alert_repeat_seconds: int = 300
     alert_max_repeats: int = 20
     window_on_exit: str = "close"
 
@@ -453,7 +454,7 @@ def load_config(config_path, secrets_path, workdir, instance_id: str = "default"
         raise ConfigError("runtime 格式非法")
     runtime = RuntimeSettings(
         evidence_retention_days=_require_int(runtime_raw.get("evidence_retention_days", 30), "evidence_retention_days", 0),
-        alert_repeat_seconds=_require_int(runtime_raw.get("alert_repeat_seconds", 30), "alert_repeat_seconds", 5),
+        alert_repeat_seconds=_require_int(runtime_raw.get("alert_repeat_seconds", 300), "alert_repeat_seconds", 5),
         alert_max_repeats=_require_int(runtime_raw.get("alert_max_repeats", 20), "alert_max_repeats", 1),
         window_on_exit=runtime_raw.get("window_on_exit", "close"),
     )
