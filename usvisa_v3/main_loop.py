@@ -378,6 +378,7 @@ class InstanceRunner:
         self._old_handlers: dict = {}
         self._done_emitted = False
         self._last_step_key: str | None = None
+        self._egress_was_error = False
 
     # ---- 基础时间/IO ----
     def _mono(self) -> float:
@@ -1288,7 +1289,7 @@ class InstanceRunner:
         self._egress_lock = threading.Lock()
         monitor_factory = deps.monitor_factory or _resolve("EgressMonitor")
         mon_kwargs = {
-            "interval": float(deps.probe_interval if deps.probe_interval is not None else 60.0),
+            "interval": float(deps.probe_interval if deps.probe_interval is not None else 15.0),
             "max_age": float(deps.probe_max_age if deps.probe_max_age is not None else 85.0),
             "on_change": self._on_egress_change,
             "evidence": self._evidence,
@@ -3071,6 +3072,8 @@ class InstanceRunner:
                     "egress_country": getattr(snap, "country", None) or self._egress_country,
                     "egress_checked_at": self._iso_from_mono(getattr(snap, "checked_mono", None)),
                     "egress_valid_until": self._iso_from_mono(getattr(snap, "valid_until_mono", None)),
+                    "egress_rtt_ms": getattr(snap, "rtt_ms", None),
+                    "egress_error": getattr(snap, "error", None),
                 })
             if self._relay is not None:
                 try:
@@ -3136,7 +3139,14 @@ class InstanceRunner:
             self._refresh_status()
             err = getattr(snapshot, "error", None)
             if err:
-                self._emit("WARNING", f"egress_probe_error: {err}")
+                self._egress_was_error = True
+                self._emit("WARNING", f"代理探活失败（3 秒后重试）：{err}")
+            elif self._egress_was_error and getattr(snapshot, "breaker", None) is None:
+                self._egress_was_error = False
+                ip = getattr(snapshot, "ip", None) or "--"
+                rtt = getattr(snapshot, "rtt_ms", None)
+                rtt_part = f"，延迟 {rtt:.0f}ms" if rtt is not None else ""
+                self._emit("INFO", f"代理探活已恢复：出口 IP {ip}{rtt_part}")
         except Exception:
             pass
 
@@ -3328,16 +3338,25 @@ def _make_out(out, err):
 
 
 def run_single(config_path, secrets_path, workdir=None, active_dir=None, *, deps=None,
-               out=None, err=None) -> int:
+               out=None, err=None, proxy_pool_path=None) -> int:
     deps = deps or RuntimeDeps()
     out_stream, err_stream = _make_out(out if out is not None else deps.out,
                                        err if err is not None else deps.err)
     redactor = Redactor()
     workdir_path = Path(workdir) if workdir is not None else REPO_ROOT
+    pool: dict[str, dict] | None = None
+    if proxy_pool_path:
+        try:
+            from .proxy import load_proxy_pool
+            pool = load_proxy_pool(proxy_pool_path)
+        except Exception as exc:
+            _write_line(err_stream, f"[default] 代理池加载失败: {type(exc).__name__}: {exc}")
+            return 1
     load_fn = deps.load_config_fn or _resolve("load_config")
     try:
         cfg = _call_compat(load_fn, str(config_path), str(secrets_path),
-                           str(workdir_path), instance_id="default", redactor=redactor)
+                           str(workdir_path), instance_id="default", redactor=redactor,
+                           proxy_pool=pool)
     except Exception as exc:
         _write_line(err_stream, f"[default] 配置/凭据校验失败: {type(exc).__name__}")
         return 1
@@ -3363,10 +3382,18 @@ def run_worker(instances_path, instance_id, active_dir=None, *, deps=None,
     except Exception as exc:
         _write_line(err_stream, f"[{instance_id}] 实例配置错误: {type(exc).__name__}")
         return 1
+    pool: dict[str, dict] = {}
+    try:
+        from .instances import load_master_pool
+        pool = load_master_pool(str(instances_path))
+    except Exception as exc:
+        _write_line(err_stream, f"[{instance_id}] 代理池加载失败: {type(exc).__name__}: {exc}")
+        return 1
     load_fn = deps.load_config_fn or _resolve("load_config")
     try:
         cfg = _call_compat(load_fn, str(spec.config_real), str(spec.secrets_real),
-                           str(spec.workdir_real), instance_id=spec.id, redactor=redactor)
+                           str(spec.workdir_real), instance_id=spec.id, redactor=redactor,
+                           proxy_pool=pool)
     except Exception as exc:
         _write_line(err_stream, f"[{instance_id}] 配置/凭据校验失败: {type(exc).__name__}")
         return 1

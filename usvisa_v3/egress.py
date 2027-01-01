@@ -104,6 +104,7 @@ class EgressSnapshot:
     state: str
     breaker: str | None
     error: str | None = None
+    rtt_ms: float | None = None
 
     @property
     def fresh(self) -> bool:
@@ -253,8 +254,9 @@ class EgressMonitor(threading.Thread):
                 return new
             if self.clock is not None:
                 self.clock.apply_egress_sample(sample)
+            rtt_ms = round(float(getattr(sample, "elapsed_s", 0.0) or 0.0) * 1000.0, 1)
             new = EgressSnapshot(sample.ip, sample.country, self.expected_ip, sample.received_mono,
-                                 sample.received_mono + self._max_age, "verified", None, None)
+                                 sample.received_mono + self._max_age, "verified", None, None, rtt_ms)
             self._set(new)
             self._ok_count += 1
             self._rtt_total += float(getattr(sample, "elapsed_s", 0.0) or 0.0)

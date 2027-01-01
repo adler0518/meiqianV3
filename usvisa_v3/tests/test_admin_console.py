@@ -25,7 +25,7 @@ SECURITY_ANSWERS = {
 
 
 @contextmanager
-def _instance(tmp: Path, *, with_password: bool = True):
+def _instance(tmp: Path, *, with_password: bool = True, with_pool: bool = False):
     workdir = tmp / "instances" / "gj_shanghai"
     workdir.mkdir(parents=True, exist_ok=True)
     os.chmod(workdir, 0o700)
@@ -64,7 +64,7 @@ def _instance(tmp: Path, *, with_password: bool = True):
     secrets_path.write_text("\n".join(secrets_lines) + "\n", encoding="utf-8")
     os.chmod(secrets_path, 0o600)
     master = tmp / "instances.json"
-    master.write_text(json.dumps({
+    master_obj = {
         "version": 1,
         "instances": [{
             "id": "gj_shanghai",
@@ -73,7 +73,31 @@ def _instance(tmp: Path, *, with_password: bool = True):
             "secrets": "instances/gj_shanghai/secrets.env",
             "workdir": "instances/gj_shanghai",
         }],
-    }, ensure_ascii=False, indent=2), encoding="utf-8")
+    }
+    if with_pool:
+        pool_path = tmp / "proxies.json"
+        pool_path.write_text(json.dumps({
+            "version": 1,
+            "proxies": [
+                {"id": "iproyal-test", "label": "IPRoyal 测试", "provider": "iproyal",
+                 "country": "us", "note": "测试平台条目",
+                 "account": "tester@example.test", "account_pass": "ACC-SECRET",
+                 "dashboard_url": "https://dashboard.example.test/orders/123",
+                 "endpoints": [
+                    {"server": "geo.iproyal.com:12321", "user": "pool-user",
+                     "pass": "POOL-SECRET-PASS", "pass_mode": "base"}]},
+                {"id": "decodo-test", "label": "Decodo 测试", "provider": "decodo",
+                 "country": "us", "note": "固定端口平台", "endpoints": [
+                    {"server": "dc.decodo.com:10001", "user": "spu", "pass": "SP-PASS", "pass_mode": "assembled"},
+                    {"server": "dc.decodo.com:10002", "user": "spu", "pass": "SP-PASS", "pass_mode": "assembled"}]},
+                {"id": "kdl-test", "label": "快代理测试（未配置）", "provider": "kdl",
+                 "country": "us", "note": "", "endpoints": [
+                    {"server": "", "user": "", "pass": "", "pass_mode": "base"}]},
+            ],
+        }, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.chmod(pool_path, 0o600)
+        master_obj["proxy_pool"] = "proxies.json"
+    master.write_text(json.dumps(master_obj, ensure_ascii=False, indent=2), encoding="utf-8")
     os.chmod(master, 0o600)
     try:
         yield master, config_path, secrets_path
@@ -235,6 +259,187 @@ class RealStoreTests(unittest.TestCase):
                 ok, error, code = store.update_profile("gj_shanghai", {"profile_mode": "other"})
                 self.assertFalse(ok)
                 self.assertEqual(code, 400)
+                ok, error, code = store.update_profile("gj_shanghai", {"proxy_provider": "moon"})
+                self.assertFalse(ok)
+                self.assertEqual(code, 400)
+                self.assertIn("代理提供商", error)
+
+    def test_update_profile_switches_proxy_provider_and_persists_creds(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            with _instance(tmp_path) as (master, config_path, secrets_path):
+                store = ac.RealAdminStore(master)
+                # 默认 provider 为 iproyal，快照与旧字段一致
+                order = store.snapshot()[0]
+                self.assertEqual(order["proxy_provider"], "iproyal")
+                self.assertEqual(order["proxy_user"], "test-proxy-user")
+                self.assertEqual(order["proxy_pass"], "test-proxy-pass")
+                self.assertTrue(order["proxy_providers"]["iproyal"]["configured"])
+                self.assertFalse(order["proxy_providers"]["decodo"]["configured"])
+
+                # 切到 decodo（免费数据中心网关 + 固定 IP 端口，assembled 原样密码）
+                ok, error, code = store.update_profile("gj_shanghai", {
+                    "proxy_provider": "decodo",
+                    "proxy_pass_mode": "assembled",
+                    "proxy_user": "spqxec644g",
+                    "proxy_pass": "jb3Yl~llR79SjnG9zg",
+                    "proxy_server": "dc.decodo.com:10001",
+                })
+                self.assertTrue(ok, error)
+                saved_cfg = json.loads(config_path.read_text(encoding="utf-8"))
+                self.assertEqual(saved_cfg["proxy"]["provider"], "decodo")
+                self.assertEqual(saved_cfg["proxy"]["pass_mode"], "assembled")
+                secrets_text = secrets_path.read_text(encoding="utf-8")
+                self.assertIn("DECODO_USER=spqxec644g", secrets_text)
+                self.assertIn("DECODO_PASS=jb3Yl~llR79SjnG9zg", secrets_text)
+                self.assertIn("DECODO_SERVER=dc.decodo.com:10001", secrets_text)
+                # 旧 iproyal 凭据不被覆盖
+                self.assertIn("PROXY_USER=test-proxy-user", secrets_text)
+                self.assertIn("IPROYAL_PASS=test-proxy-pass", secrets_text)
+
+                snap = store.snapshot()[0]
+                self.assertEqual(snap["proxy_provider"], "decodo")
+                self.assertEqual(snap["proxy_pass_mode"], "assembled")
+                self.assertEqual(snap["proxy_user"], "spqxec644g")
+                self.assertEqual(snap["proxy_server"], "dc.decodo.com:10001")
+                self.assertTrue(snap["proxy_providers"]["decodo"]["configured"])
+                self.assertTrue(snap["proxy_configured"])
+
+                # 再切快代理 FPS
+                ok, error, code = store.update_profile("gj_shanghai", {
+                    "proxy_provider": "kdl",
+                    "proxy_user": "kdl-user-1",
+                    "proxy_pass": "KDL-SECRET",
+                    "proxy_server": "abc.kdlfps.com:12321",
+                })
+                self.assertTrue(ok, error)
+                saved_cfg = json.loads(config_path.read_text(encoding="utf-8"))
+                self.assertEqual(saved_cfg["proxy"]["provider"], "kdl")
+                secrets_text = secrets_path.read_text(encoding="utf-8")
+                self.assertIn("KDL_USER=kdl-user-1", secrets_text)
+                self.assertIn("KDL_PASS=KDL-SECRET", secrets_text)
+                self.assertIn("KDL_SERVER=abc.kdlfps.com:12321", secrets_text)
+
+                # 切回 iproyal 后凭据与默认一致
+                ok, error, code = store.update_profile("gj_shanghai", {"proxy_provider": "iproyal"})
+                self.assertTrue(ok, error)
+                saved_cfg = json.loads(config_path.read_text(encoding="utf-8"))
+                # provider 切回 iproyal 时 pass_mode 保持 assembled（用户后续可在管理台改回 base）
+                self.assertEqual(saved_cfg["proxy"]["pass_mode"], "assembled")
+                snap = store.snapshot()[0]
+                self.assertEqual(snap["proxy_provider"], "iproyal")
+                self.assertEqual(snap["proxy_user"], "test-proxy-user")
+
+                # kdl 缺少网关地址在快照中不算已配置（PROXY_SERVER 兜底一并移除后）
+                secrets_lines = secrets_path.read_text(encoding="utf-8").splitlines()
+                keep = [line for line in secrets_lines
+                        if not line.startswith(("KDL_SERVER=", "PROXY_SERVER="))]
+                secrets_path.write_text("\n".join(keep) + "\n", encoding="utf-8")
+                os.chmod(secrets_path, 0o600)
+                store.reload()
+                snap = store.snapshot()[0]
+                self.assertFalse(snap["proxy_providers"]["kdl"]["configured"])
+
+    def test_proxy_pool_selection_and_sanitized_options(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            with _instance(tmp_path, with_pool=True) as (master, config_path, _secrets):
+                store = ac.RealAdminStore(master)
+                order = store.snapshot()[0]
+                self.assertEqual(order["proxy_pool_id"], "")
+                self.assertFalse(order["proxy_pool_configured"])
+                # 有池时只认平台选择：未选平台不算已配置
+                self.assertFalse(order["proxy_configured"])
+                self.assertIn("代理平台", order["required_missing"])
+                opts = {o["id"]: o for o in order["proxy_pool_options"]}
+                self.assertEqual(set(opts), {"iproyal-test", "decodo-test", "kdl-test"})
+                # 池选项脱敏：不含 user/pass/网关/具体 IP，只展示平台级信息
+                self.assertEqual(set(opts["iproyal-test"]),
+                                 {"id", "label", "provider", "country", "note",
+                                  "endpoint_count", "configured_count", "configured"})
+                self.assertEqual(opts["decodo-test"]["endpoint_count"], 2)
+                self.assertEqual(opts["decodo-test"]["configured_count"], 2)
+                self.assertTrue(opts["iproyal-test"]["configured"])
+                self.assertTrue(opts["decodo-test"]["configured"])
+                self.assertFalse(opts["kdl-test"]["configured"])
+                dumped = json.dumps(order, ensure_ascii=False)
+                self.assertNotIn("POOL-SECRET-PASS", dumped)
+                self.assertNotIn("SP-PASS", dumped)
+                self.assertNotIn("pool-user", dumped)
+                self.assertNotIn("dc.decodo.com:10001", dumped)
+                self.assertNotIn("geo.iproyal.com:12321", dumped)
+
+                # 选择池条目 → config.json proxy.pool_id
+                ok, error, code = store.update_profile("gj_shanghai", {"proxy_pool_id": "decodo-test"})
+                self.assertTrue(ok, error)
+                saved = json.loads(config_path.read_text(encoding="utf-8"))
+                self.assertEqual(saved["proxy"]["pool_id"], "decodo-test")
+                snap = store.snapshot()[0]
+                self.assertEqual(snap["proxy_pool_id"], "decodo-test")
+                self.assertTrue(snap["proxy_pool_configured"])
+                self.assertTrue(snap["proxy_configured"])
+
+                # 不存在的条目拒绝
+                ok, error, code = store.update_profile("gj_shanghai", {"proxy_pool_id": "nope"})
+                self.assertFalse(ok)
+                self.assertEqual(code, 400)
+                self.assertIn("代理池", error)
+
+                # 清空选择回退旧 env 凭据方式
+                ok, error, code = store.update_profile("gj_shanghai", {"proxy_pool_id": ""})
+                self.assertTrue(ok, error)
+                saved = json.loads(config_path.read_text(encoding="utf-8"))
+                self.assertNotIn("pool_id", saved["proxy"])
+                snap = store.snapshot()[0]
+                self.assertFalse(snap["proxy_configured"])
+                self.assertIn("代理平台", snap["required_missing"])
+
+    def test_proxy_pool_load_error_reported(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            with _instance(tmp_path) as (master, _config, _secrets):
+                raw = json.loads(master.read_text(encoding="utf-8"))
+                raw["proxy_pool"] = "missing-proxies.json"
+                master.write_text(json.dumps(raw, ensure_ascii=False), encoding="utf-8")
+                os.chmod(master, 0o600)
+                store = ac.RealAdminStore(master)
+                order = store.snapshot()[0]
+                self.assertIn("代理池加载失败", order["proxy_pool_error"] or "")
+                self.assertEqual(order["proxy_pool_options"], [])
+
+    def test_proxy_detail_api_shows_access_info(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            with _instance(tmp_path, with_pool=True) as (master, _c, _s):
+                with _running_server(master) as server:
+                    port = server.server_address[1]
+                    code, _headers, raw, payload = _request(port, "GET", "/api/proxy?pool_id=iproyal-test")
+                    self.assertEqual(code, 200)
+                    self.assertTrue(payload["ok"])
+                    info = payload["proxy"]
+                    # 返回实际接入信息：平台账号/后台链接/接入账密/模式说明/网关
+                    self.assertEqual(info["label"], "IPRoyal 测试")
+                    self.assertEqual(info["account"], "tester@example.test / ACC-SECRET")
+                    self.assertEqual(info["dashboard_url"], "https://dashboard.example.test/orders/123")
+                    self.assertEqual(info["users"], ["pool-user"])
+                    self.assertEqual(info["passes"], ["POOL-SECRET-PASS"])
+                    self.assertEqual(info["pass_mode"], "base")
+                    self.assertEqual(info["pass_mode_note"], "程序自动拼粘性会话后缀")
+                    self.assertEqual(info["gateway"], "geo.iproyal.com:12321")
+                    self.assertTrue(info["configured"])
+                    # 多端口平台展示端口范围（Decodo 测试两条：10001、10002）
+                    code, _h, raw, payload = _request(port, "GET", "/api/proxy?pool_id=decodo-test")
+                    self.assertEqual(code, 200)
+                    info = payload["proxy"]
+                    self.assertEqual(info["gateway"], "dc.decodo.com:10001~10002")
+                    self.assertEqual(info["users"], ["spu"])
+                    self.assertEqual(info["passes"], ["SP-PASS"])
+                    self.assertEqual(info["pass_mode_note"], "原样透传，不拼后缀")
+                    self.assertEqual(info["endpoint_count"], 2)
+                    # 不存在的条目 → 404
+                    code, _h, raw, payload = _request(port, "GET", "/api/proxy?pool_id=nope")
+                    self.assertEqual(code, 404)
+                    self.assertFalse(payload["ok"])
 
     def test_start_and_stop_worker_runs_real_cli_after_required_fields_complete(self):
         class _FakeStdin:
@@ -482,8 +687,14 @@ class AdminHtmlTests(unittest.TestCase):
             "时段偏好",
             "自定义时段范围",
             "排除日期",
-            "代理用户名",
-            "代理密码",
+            "代理池",
+            "请选择代理平台",
+            "详情",
+            "renderProxyPicker",
+            "renderProxyPopover",
+            "proxy-popover",
+            "savePoolChoice",
+            "/api/proxy",
             "成员英文姓名",
             "安全问题",
             "必填",

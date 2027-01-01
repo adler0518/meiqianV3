@@ -171,7 +171,9 @@ def _validate_night(posts, overrides, pacing: Pacing) -> None:
 
 
 def load_config(config_path, secrets_path, workdir, instance_id: str = "default",
-                redactor: Redactor | None = None) -> Config:
+                redactor: Redactor | None = None,
+                proxy_pool: dict[str, dict] | None = None,
+                endpoint_selector=None) -> Config:
     layout = Layout(Path(workdir), instance_id)
     redactor = redactor or Redactor()
     try:
@@ -211,7 +213,8 @@ def load_config(config_path, secrets_path, workdir, instance_id: str = "default"
         redactor.add(answer)
 
     try:
-        proxy = build_proxy(raw.get("proxy") or {}, env, redactor)
+        proxy = build_proxy(raw.get("proxy") or {}, env, redactor, proxy_pool,
+                            endpoint_selector)
     except ProxyError as exc:
         raise ConfigError(str(exc)) from exc
 

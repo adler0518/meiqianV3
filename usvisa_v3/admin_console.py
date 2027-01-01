@@ -71,6 +71,7 @@ EXIT_REASON_LABELS = {
 
 PART_LABELS = {"morning": "上午", "afternoon": "下午"}
 TIME_RANGE_RE = re.compile(r"^([01]\d|2[0-3]):[0-5]\d-([01]\d|2[0-3]):[0-5]\d$")
+PROVIDER_LABELS = {"iproyal": "IPRoyal", "kdl": "快代理", "decodo": "Decodo"}
 
 
 def _now_iso() -> str:
@@ -266,6 +267,8 @@ class RealAdminStore:
         self.master_path = Path(instances_path) if instances_path else REPO_ROOT / "instances.json"
         self.orders: dict[str, dict[str, Any]] = {}
         self.load_error: str | None = None
+        self.proxy_pool: dict[str, dict] = {}
+        self.proxy_pool_error: str | None = None
         self._workers: dict[str, Any] = {}
         self._popen_factory = popen_factory or subprocess.Popen
         self.reload()
@@ -275,6 +278,8 @@ class RealAdminStore:
         with self._lock:
             entries: dict[str, dict[str, Any]] = {}
             load_error: str | None = None
+            self.proxy_pool = {}
+            self.proxy_pool_error = None
             if not self.master_path.exists():
                 self.orders = {}
                 self.load_error = None
@@ -288,6 +293,18 @@ class RealAdminStore:
                 self.load_error = f"instances.json 不可读或 JSON 非法: {exc}"
                 return
             master_dir = self.master_path.resolve().parent
+            # 代理池（可选）：instances.json 顶层 proxy_pool 字段指向池文件（0600）
+            pool_raw = raw.get("proxy_pool")
+            if pool_raw:
+                if not isinstance(pool_raw, str) or not pool_raw.strip():
+                    self.proxy_pool_error = "instances.json 的 proxy_pool 必须为非空字符串路径"
+                else:
+                    pool_path = _resolve_path(master_dir, pool_raw)
+                    try:
+                        from usvisa_v3.proxy import load_proxy_pool
+                        self.proxy_pool = load_proxy_pool(pool_path)
+                    except Exception as exc:
+                        self.proxy_pool_error = f"代理池加载失败: {exc}"
             for item in raw.get("instances") or []:
                 if not isinstance(item, dict):
                     continue
@@ -388,10 +405,70 @@ class RealAdminStore:
 
         password = env.get("USVISA_PASSWORD", "").strip()
         has_password = bool(password)
-        proxy_user = (env.get("PROXY_USER") or env.get("IPROYAL_USER") or "").strip()
-        proxy_pass = (env.get("IPROYAL_PASS") or env.get("PROXY_PASS") or "").strip()
-        proxy_configured = bool(proxy_user and proxy_pass)
-        proxy_text = f"{proxy_user} / {proxy_pass}" if proxy_configured else ""
+        proxy_raw = cfg.get("proxy") if isinstance(cfg.get("proxy"), dict) else {}
+        proxy_provider = str(proxy_raw.get("provider") or "iproyal").strip().lower()
+        if proxy_provider not in ("iproyal", "kdl", "decodo"):
+            proxy_provider = "iproyal"
+        proxy_pass_mode = str(proxy_raw.get("pass_mode") or "base").strip().lower()
+        if proxy_pass_mode not in ("base", "assembled"):
+            proxy_pass_mode = "base"
+
+        def _provider_creds(name: str) -> dict[str, str]:
+            if name == "iproyal":
+                user = env.get("PROXY_USER") or env.get("IPROYAL_USER") or ""
+                pass_val = env.get("IPROYAL_PASS") or env.get("PROXY_PASS") or ""
+                server = env.get("IPROYAL_SERVER") or env.get("PROXY_SERVER") or ""
+            elif name == "kdl":
+                user = env.get("KDL_USER") or env.get("PROXY_USER") or ""
+                pass_val = env.get("KDL_PASS") or env.get("PROXY_PASS") or ""
+                server = env.get("KDL_SERVER") or env.get("PROXY_SERVER") or ""
+            else:
+                user = env.get("DECODO_USER") or env.get("PROXY_USER") or ""
+                pass_val = env.get("DECODO_PASS") or env.get("PROXY_PASS") or ""
+                server = env.get("DECODO_SERVER") or env.get("PROXY_SERVER") or ""
+            configured = bool(user and pass_val and (server or name != "kdl"))
+            return {"user": user, "pass": pass_val, "server": server, "configured": configured}
+
+        proxy_providers = {name: _provider_creds(name) for name in ("iproyal", "kdl", "decodo")}
+        current_creds = proxy_providers[proxy_provider]
+        # 存在代理池时：凭据由池集中管理，API/页面不再输出旧式 env 凭据与网关地址
+        hide_env_creds = bool(self.proxy_pool)
+        proxy_user = "" if hide_env_creds else current_creds["user"]
+        proxy_pass = "" if hide_env_creds else current_creds["pass"]
+        proxy_server = "" if hide_env_creds else current_creds["server"]
+        proxy_providers_out: dict[str, dict[str, str]] = {} if hide_env_creds else proxy_providers
+        # 代理池（凭据集中管理，不展示 user/pass；选择层面只展示平台，
+        # 具体出口 IP 由程序每次 run 启动时从 endpoints 中自动选择）
+        pool_options: list[dict[str, Any]] = []
+        for pid, pool_entry in self.proxy_pool.items():
+            provider_name = str(pool_entry.get("provider") or "").strip().lower()
+            endpoints = pool_entry.get("endpoints")
+            endpoints = endpoints if isinstance(endpoints, list) else []
+            configured_count = 0
+            for ep in endpoints:
+                if not isinstance(ep, dict):
+                    continue
+                ep_server = str(ep.get("server") or "").strip()
+                ep_user = str(ep.get("user") or "").strip()
+                ep_pass = str(ep.get("pass") or "").strip()
+                if ep_user and ep_pass and (ep_server or provider_name != "kdl"):
+                    configured_count += 1
+            pool_options.append({
+                "id": pid,
+                "label": str(pool_entry.get("label") or pid),
+                "provider": provider_name,
+                "country": str(pool_entry.get("country") or "us").strip().lower(),
+                "note": str(pool_entry.get("note") or ""),
+                "endpoint_count": len(endpoints),
+                "configured_count": configured_count,
+                "configured": configured_count > 0,
+            })
+        pool_id = str(proxy_raw.get("pool_id") or "").strip()
+        pool_selected = bool(pool_id and pool_id in self.proxy_pool)
+        # 有代理池时只认平台选择（不再回退 env 凭据）；无池部署保持旧 env 凭据判定
+        proxy_configured = pool_selected if self.proxy_pool else current_creds["configured"]
+        proxy_text = (f"{proxy_user} / {proxy_pass}" if proxy_configured else "") \
+            if not hide_env_creds else ""
         member_ready = (not members) or all(m["surname_en"] and m["given_name_en"] for m in members)
         required_missing: list[str] = []
         if not username:
@@ -407,7 +484,7 @@ class RealAdminStore:
         if profile_mode not in {"persistent", "fresh"}:
             required_missing.append("profile_mode")
         if not proxy_configured:
-            required_missing.append("代理凭据")
+            required_missing.append("代理平台" if self.proxy_pool else "代理凭据")
 
         state_file = entry["workdir"] / "state" / "state.json"
         phase = "idle"
@@ -482,8 +559,16 @@ class RealAdminStore:
             "answer_set_count": answer_set_count,
             "password": password,
             "has_password": has_password,
+            "proxy_provider": proxy_provider,
+            "proxy_providers": proxy_providers_out,
+            "proxy_pass_mode": proxy_pass_mode,
+            "proxy_pool_options": pool_options,
+            "proxy_pool_id": pool_id,
+            "proxy_pool_configured": pool_selected,
+            "proxy_pool_error": self.proxy_pool_error,
             "proxy_user": proxy_user,
             "proxy_pass": proxy_pass,
+            "proxy_server": proxy_server,
             "proxy_text": proxy_text,
             "proxy_configured": proxy_configured,
             "profile_mode": profile_mode,
@@ -508,6 +593,9 @@ class RealAdminStore:
             "egress_ip": sd.get("egress_ip"),
             "egress_country": sd.get("egress_country"),
             "egress_state": sd.get("egress_state"),
+            "egress_rtt_ms": sd.get("egress_rtt_ms"),
+            "egress_checked_at": sd.get("egress_checked_at"),
+            "egress_error": sd.get("egress_error"),
             "manual_reason": sd.get("manual_reason"),
             "manual_since": sd.get("manual_since"),
             "clock_offset_ms": sd.get("clock_offset_ms"),
@@ -531,7 +619,11 @@ class RealAdminStore:
                 return False, "order not found", 404
             if not isinstance(profile, dict):
                 return False, "profile 需为对象", 400
-            cfg = copy.deepcopy(entry["config"]) if isinstance(entry.get("config"), dict) else {}
+            try:
+                disk_cfg = json.loads(entry["config_path"].read_text(encoding="utf-8"))
+                cfg = disk_cfg if isinstance(disk_cfg, dict) else copy.deepcopy(entry["config"])
+            except (OSError, ValueError):
+                cfg = copy.deepcopy(entry["config"]) if isinstance(entry.get("config"), dict) else {}
             account = cfg.get("account") if isinstance(cfg.get("account"), dict) else {}
             cfg["account"] = account
             answers = account.get("security_answers") if isinstance(account.get("security_answers"), dict) else {}
@@ -672,6 +764,33 @@ class RealAdminStore:
                         if "\n" in clean or "\r" in clean:
                             raise ValueError("登录密码不能包含换行")
                         env_updates["USVISA_PASSWORD"] = clean
+                proxy_cfg = cfg.get("proxy") if isinstance(cfg.get("proxy"), dict) else {}
+                cfg["proxy"] = proxy_cfg
+                provider_target = str(proxy_cfg.get("provider") or "iproyal").strip().lower()
+                if provider_target not in ("iproyal", "kdl", "decodo"):
+                    provider_target = "iproyal"
+                if "proxy_pool_id" in profile:
+                    value = profile["proxy_pool_id"]
+                    if not isinstance(value, str):
+                        raise ValueError("代理池条目 ID 必须为字符串")
+                    clean = value.strip()
+                    if clean:
+                        if clean not in self.proxy_pool:
+                            raise ValueError(f"代理池不存在条目: {clean}")
+                        proxy_cfg["pool_id"] = clean
+                    else:
+                        proxy_cfg.pop("pool_id", None)
+                if "proxy_provider" in profile:
+                    value = profile["proxy_provider"]
+                    if not isinstance(value, str) or value not in ("iproyal", "kdl", "decodo"):
+                        raise ValueError("代理提供商仅支持 iproyal/kdl/decodo")
+                    provider_target = value
+                    proxy_cfg["provider"] = value
+                if "proxy_pass_mode" in profile:
+                    value = profile["proxy_pass_mode"]
+                    if not isinstance(value, str) or value not in ("base", "assembled"):
+                        raise ValueError("密码模式仅支持 base 或 assembled")
+                    proxy_cfg["pass_mode"] = value
                 if "proxy_user" in profile:
                     value = profile["proxy_user"]
                     if not isinstance(value, str):
@@ -680,7 +799,12 @@ class RealAdminStore:
                     if "\n" in clean or "\r" in clean:
                         raise ValueError("代理用户名不能包含换行")
                     if clean:
-                        user_key = "IPROYAL_USER" if ("IPROYAL_USER" in existing_env and "PROXY_USER" not in existing_env) else "PROXY_USER"
+                        if provider_target == "kdl":
+                            user_key = "KDL_USER"
+                        elif provider_target == "decodo":
+                            user_key = "DECODO_USER"
+                        else:
+                            user_key = "IPROYAL_USER" if ("IPROYAL_USER" in existing_env and "PROXY_USER" not in existing_env) else "PROXY_USER"
                         env_updates[user_key] = clean
                 if "proxy_pass" in profile:
                     value = profile["proxy_pass"]
@@ -690,8 +814,28 @@ class RealAdminStore:
                     if "\n" in clean or "\r" in clean:
                         raise ValueError("代理密码不能包含换行")
                     if clean:
-                        pass_key = "IPROYAL_PASS" if ("IPROYAL_PASS" in existing_env and "PROXY_PASS" not in existing_env) else "PROXY_PASS"
+                        if provider_target == "kdl":
+                            pass_key = "KDL_PASS"
+                        elif provider_target == "decodo":
+                            pass_key = "DECODO_PASS"
+                        else:
+                            pass_key = "IPROYAL_PASS" if ("IPROYAL_PASS" in existing_env and "PROXY_PASS" not in existing_env) else "PROXY_PASS"
                         env_updates[pass_key] = clean
+                if "proxy_server" in profile:
+                    value = profile["proxy_server"]
+                    if not isinstance(value, str):
+                        raise ValueError("代理网关地址必须为字符串")
+                    clean = value.strip()
+                    if "\n" in clean or "\r" in clean:
+                        raise ValueError("代理网关地址不能包含换行")
+                    if clean:
+                        if provider_target == "kdl":
+                            server_key = "KDL_SERVER"
+                        elif provider_target == "decodo":
+                            server_key = "DECODO_SERVER"
+                        else:
+                            server_key = "PROXY_SERVER"
+                        env_updates[server_key] = clean
             except ValueError as exc:
                 return False, str(exc), 400
 
@@ -924,6 +1068,15 @@ code { background: #eef2f7; padding: 2px 5px; border-radius: 5px; }
 .note { color: #627d98; font-size: 12px; }
 .save-ok { color: #065f46; font-size: 12px; font-weight: 600; }
 .save-err { color: #b42318; font-size: 12px; font-weight: 600; }
+.proxy-popover { position: fixed; inset: 0; z-index: 30; }
+.proxy-popover-backdrop { position: absolute; inset: 0; background: rgba(16,42,67,.28); }
+.proxy-popover-panel { position: absolute; right: 0; top: 0; height: 100%; width: min(430px, 94vw); background: #fff; box-shadow: -10px 0 28px rgba(16,42,67,.22); overflow: auto; padding: 18px 20px 26px; }
+.proxy-popover-panel h3 { margin: 0 0 4px; font-size: 16px; display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.proxy-popover-panel .sub { color: #627d98; font-size: 12px; margin-bottom: 12px; }
+.proxy-popover-panel dl { display: grid; grid-template-columns: 92px 1fr; gap: 8px 12px; margin: 0; font-size: 13px; }
+.proxy-popover-panel dt { color: #627d98; font-weight: 700; }
+.proxy-popover-panel dd { margin: 0; word-break: break-all; line-height: 1.55; }
+.proxy-popover-panel a { color: #2680c2; word-break: break-all; }
 </style>
 </head>
 <body>
@@ -1295,7 +1448,28 @@ function renderControlSection(order) {
   const showManual = Boolean(order.worker_running && (order.manual_reason || order.status === 'MANUAL_WAIT' || order.status === 'PAUSED' || order.status === 'WAITING_START'));
   addLive('实时状态', order.detail || '');
   addLive('浏览器', order.chrome_running ? `运行中（PID ${order.chrome_pid}）` : '未运行');
-  addLive('代理出口', order.worker_running ? (order.egress_ip ? `${order.egress_ip}（${order.egress_country || '未知'}）${order.egress_state === 'verified' ? ' · 已验证' : ''}` : '未申请') : '—');
+  let egressText = '—';
+  if (order.worker_running) {
+    if (order.egress_ip) {
+      let ageText = '';
+      if (order.egress_checked_at) {
+        const dt = new Date(order.egress_checked_at);
+        if (!Number.isNaN(dt.getTime())) {
+          const sec = Math.max(0, Math.floor((Date.now() - dt.getTime()) / 1000));
+          ageText = `（${sec} 秒前检测）`;
+        }
+      }
+      if (order.egress_error) {
+        egressText = `${order.egress_ip}（${order.egress_country || '未知'}）· 探测重试中（${order.egress_error}）${ageText}`;
+      } else {
+        const rttText = (order.egress_rtt_ms !== null && order.egress_rtt_ms !== undefined) ? ` · 延迟 ${Math.round(order.egress_rtt_ms)}ms` : '';
+        egressText = `${order.egress_ip}（${order.egress_country || '未知'}）· 正常${rttText}${ageText}`;
+      }
+    } else {
+      egressText = '未申请';
+    }
+  }
+  addLive('代理出口', egressText);
   addLive('本地 Relay', order.relay_alive ? '运行中' : '未运行');
   if (showManual && order.manual_reason) addLive('人工验证', manualReasonText(order.manual_reason));
   if (order.clock_uncertainty_ms !== null && order.clock_uncertainty_ms !== undefined) {
@@ -1340,6 +1514,123 @@ function renderControlSection(order) {
   }
   return box;
 }
+function renderProxyPicker(order) {
+  const box = div('section');
+  box.id = 'modal-proxy-section';
+  const title = document.createElement('h3');
+  const left = document.createElement('span');
+  left.textContent = '代理';
+  const badge = div(order.proxy_pool_id ? (order.proxy_pool_configured ? 'badge ok' : 'badge miss')
+    : 'badge miss', order.proxy_pool_id ? (order.proxy_pool_configured ? '代理平台已选择' : '所选平台已失效')
+    : '未选择代理平台');
+  title.appendChild(left);
+  title.appendChild(badge);
+  box.appendChild(title);
+
+  const poolOptions = order.proxy_pool_options || [];
+  if (!poolOptions.length) {
+    box.appendChild(div('note', '未配置代理池：使用实例 secrets.env 中的旧式代理凭据。'));
+    return box;
+  }
+
+  const row = div('controls');
+  const sel = document.createElement('select');
+  sel.id = 'proxy-pool-select';
+  const options = [{value: '', label: '请选择代理平台'}];
+  for (const o of poolOptions) {
+    options.push({value: o.id, label: o.configured ? o.label : o.label + '（凭据未配置）', disabled: !o.configured});
+  }
+  for (const opt of options) {
+    const option = document.createElement('option');
+    option.value = opt.value;
+    option.textContent = opt.label;
+    option.disabled = !!opt.disabled;
+    sel.appendChild(option);
+  }
+  sel.value = order.proxy_pool_id || '';
+  sel.onchange = () => savePoolChoice(order.order_id, sel.value);
+  row.appendChild(sel);
+
+  const detailBtn = document.createElement('button');
+  detailBtn.className = 'ghost small';
+  detailBtn.textContent = '\u24D8 详情';
+  detailBtn.title = '查看该平台的接入信息';
+  detailBtn.onclick = () => {
+    if (!sel.value) { alert('请先选择一个代理平台'); return; }
+    renderProxyPopover(sel.value);
+  };
+  row.appendChild(detailBtn);
+  box.appendChild(row);
+
+  const note = div('note', '只选择平台：具体出口 IP 由程序每次 run 启动时自动选择（随机轮换）。凭据由代理池集中管理，不在此展示。');
+  box.appendChild(note);
+  if (order.proxy_pool_error) box.appendChild(div('missing', '代理池读取异常：' + order.proxy_pool_error));
+  return box;
+}
+function proxyPopoverItem(grid, label, value, opts) {
+  const dt = document.createElement('dt');
+  dt.textContent = label;
+  const dd = document.createElement('dd');
+  if (opts && opts.link && value) {
+    const a = document.createElement('a');
+    a.href = value;
+    a.target = '_blank';
+    a.rel = 'noopener';
+    a.textContent = value;
+    dd.appendChild(a);
+  } else {
+    dd.textContent = value || '（未配置）';
+  }
+  grid.appendChild(dt);
+  grid.appendChild(dd);
+}
+function renderProxyPopover(poolId) {
+  const old = document.getElementById('proxy-popover');
+  if (old) old.remove();
+  const wrap = div('proxy-popover');
+  wrap.id = 'proxy-popover';
+  const backdrop = div('proxy-popover-backdrop');
+  backdrop.onclick = () => wrap.remove();
+  const panel = div('proxy-popover-panel');
+  const title = document.createElement('h3');
+  const left = document.createElement('span');
+  left.textContent = '代理详情';
+  const close = document.createElement('button');
+  close.className = 'ghost small';
+  close.textContent = '关闭';
+  close.onclick = () => wrap.remove();
+  title.appendChild(left);
+  title.appendChild(close);
+  panel.appendChild(title);
+  const sub = div('sub', '页面含接入凭据，仅供本机查看（管理台仅监听 127.0.0.1）');
+  panel.appendChild(sub);
+  const loading = div('note', '加载中...');
+  panel.appendChild(loading);
+  wrap.appendChild(backdrop);
+  wrap.appendChild(panel);
+  document.body.appendChild(wrap);
+  fetch('/api/proxy?pool_id=' + encodeURIComponent(poolId), {cache: 'no-store'})
+    .then(resp => resp.json())
+    .then(data => {
+      if (!data.ok) { loading.textContent = data.error || '加载失败'; return; }
+      const info = data.proxy;
+      const grid = document.createElement('dl');
+      grid.id = 'proxy-popover-grid';
+      proxyPopoverItem(grid, '名称', info.label);
+      proxyPopoverItem(grid, '提供商', info.provider);
+      proxyPopoverItem(grid, '平台账号', info.account);
+      proxyPopoverItem(grid, '后台链接', info.dashboard_url, {link: true});
+      proxyPopoverItem(grid, '接入用户名', (info.users || []).join('、'));
+      proxyPopoverItem(grid, '接入密码', (info.passes || []).join('、'));
+      proxyPopoverItem(grid, '密码模式', info.pass_mode + '（' + info.pass_mode_note + '）');
+      proxyPopoverItem(grid, '网关', info.gateway);
+      proxyPopoverItem(grid, '可用出口', info.configured_count + ' / ' + info.endpoint_count + ' 条');
+      proxyPopoverItem(grid, '状态', info.configured ? '凭据已配置，可选用' : '凭据未配置，不可选用');
+      proxyPopoverItem(grid, '说明', info.note);
+      loading.replaceWith(grid);
+    })
+    .catch(() => { loading.textContent = '加载失败，请重试'; });
+}
 function updateModalControls(order) {
   const existing = document.getElementById('modal-control-section');
   if (!existing || !order) return;
@@ -1371,6 +1662,7 @@ function renderModal() {
     root.appendChild(div('banner', `以下必填项待补充（已在下方标红）：${missing.join('、')}。填写并点击“保存资料”后即可点击“开始抢号”。`));
   }
 
+  root.appendChild(renderProxyPicker(order));
   root.appendChild(renderControlSection(order));
 
   const editBox = div('section');
@@ -1449,14 +1741,6 @@ function renderModal() {
   blacklistInput.id = 'edit-blacklist';
   formGrid.appendChild(formField('排除日期（黑名单）', false, blacklistInput, false));
 
-  const proxyUserInput = makeInput('text', order.proxy_user, '代理用户名（必填）');
-  proxyUserInput.id = 'edit-proxy-user';
-  formGrid.appendChild(formField('代理用户名', true, proxyUserInput, !order.proxy_user));
-
-  const proxyPassInput = makeInput('text', order.proxy_pass, '代理密码（必填）');
-  proxyPassInput.id = 'edit-proxy-pass';
-  formGrid.appendChild(formField('代理密码', true, proxyPassInput, !order.proxy_pass));
-
   editBox.appendChild(formGrid);
 
   const memberWrap = div('form-field');
@@ -1520,6 +1804,24 @@ function closeDetail() {
   document.getElementById('modal').hidden = true;
   renderRows();
 }
+async function savePoolChoice(orderId, poolId) {
+  const resp = await fetch('/api/action', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    cache: 'no-store',
+    body: JSON.stringify({order_id: orderId, action: 'update_profile', profile: {proxy_pool_id: poolId}}),
+  });
+  const data = await resp.json();
+  if (!data.ok) {
+    alert(data.error || '切换代理失败');
+    refresh();
+    return;
+  }
+  orders = data.orders || [];
+  renderSummary();
+  renderRows();
+  renderModal();
+}
 async function startOrder(orderId) {
   const saved = await saveProfile(orderId, {silent: true});
   if (!saved) return;
@@ -1569,8 +1871,6 @@ async function saveProfile(orderId, opts) {
   profile.time_parts = Array.from(document.querySelectorAll('.edit-time-part:checked')).map(cb => cb.value);
   profile.time_ranges = document.getElementById('edit-time-ranges').value.trim();
   profile.blacklist = document.getElementById('edit-blacklist').value.trim();
-  profile.proxy_user = document.getElementById('edit-proxy-user').value.trim();
-  profile.proxy_pass = document.getElementById('edit-proxy-pass').value.trim();
   profile.members = Array.from(document.querySelectorAll('#edit-members .member-row')).map(row => ({
     surname_en: row.querySelector('.member-surname').value.trim(),
     given_name_en: row.querySelector('.member-given').value.trim(),
@@ -1642,6 +1942,82 @@ class AdminHandler(BaseHTTPRequestHandler):
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         self._send_bytes(code, body, "application/json; charset=utf-8", head=head)
 
+    def _proxy_detail_payload(self, pool_id: str) -> dict[str, Any]:
+        pool_entry = self.store.proxy_pool.get(pool_id)
+        if pool_entry is None:
+            return {"ok": False, "error": f"代理池不存在条目: {pool_id}"}
+        provider = str(pool_entry.get("provider") or "").strip().lower()
+        endpoints = pool_entry.get("endpoints")
+        endpoints = endpoints if isinstance(endpoints, list) else []
+        configured_count = 0
+        for ep in endpoints:
+            if not isinstance(ep, dict):
+                continue
+            ep_server = str(ep.get("server") or "").strip()
+            ep_user = str(ep.get("user") or "").strip()
+            ep_pass = str(ep.get("pass") or "").strip()
+            if ep_user and ep_pass and (ep_server or provider != "kdl"):
+                configured_count += 1
+        configured = configured_count > 0
+        # 聚合接入信息：用户名/密码/模式去重；同域名网关显示端口范围
+        users = sorted({str(ep.get("user") or "").strip() for ep in endpoints
+                        if isinstance(ep, dict) and str(ep.get("user") or "").strip()})
+        passes = sorted({str(ep.get("pass") or "").strip() for ep in endpoints
+                         if isinstance(ep, dict) and str(ep.get("pass") or "").strip()})
+        modes = sorted({str(ep.get("pass_mode") or "base").strip().lower() for ep in endpoints
+                        if isinstance(ep, dict)})
+        servers = [str(ep.get("server") or "").strip() for ep in endpoints
+                   if isinstance(ep, dict) and str(ep.get("server") or "").strip()]
+        gateway_text = ""
+        if servers:
+            by_host: dict[str, list[int]] = {}
+            for server in servers:
+                host, _, port_text = server.rpartition(":")
+                if host and port_text.isdigit():
+                    by_host.setdefault(host, []).append(int(port_text))
+                else:
+                    by_host.setdefault(server, [])
+            parts = []
+            for host, ports in by_host.items():
+                if ports:
+                    ports.sort()
+                    if len(ports) == 1:
+                        parts.append(f"{host}:{ports[0]}")
+                    else:
+                        parts.append(f"{host}:{ports[0]}~{ports[-1]}")
+                else:
+                    parts.append(host)
+            gateway_text = "、".join(parts)
+        mode_text = "、".join(modes) if modes else "base"
+        if "base" in modes and "assembled" in modes:
+            mode_note = "base 出口自动拼粘性后缀，assembled 出口原样透传"
+        elif "base" in modes:
+            mode_note = "程序自动拼粘性会话后缀"
+        else:
+            mode_note = "原样透传，不拼后缀"
+        account = str(pool_entry.get("account") or "").strip()
+        account_pass = str(pool_entry.get("account_pass") or "").strip()
+        return {
+            "ok": True,
+            "proxy": {
+                "id": pool_id,
+                "label": str(pool_entry.get("label") or pool_id),
+                "provider": PROVIDER_LABELS.get(provider, provider or "未知"),
+                "country": str(pool_entry.get("country") or "us"),
+                "account": (account + (" / " + account_pass if account_pass else "")) if account else "",
+                "dashboard_url": str(pool_entry.get("dashboard_url") or "").strip(),
+                "users": users,
+                "passes": passes,
+                "pass_mode": mode_text,
+                "pass_mode_note": mode_note,
+                "gateway": gateway_text,
+                "endpoint_count": len(endpoints),
+                "configured_count": configured_count,
+                "configured": configured,
+                "note": str(pool_entry.get("note") or ""),
+            },
+        }
+
     def _read_json(self) -> dict[str, Any]:
         length = int(self.headers.get("Content-Length") or "0")
         if length <= 0:
@@ -1664,6 +2040,18 @@ class AdminHandler(BaseHTTPRequestHandler):
         path = (self.path or "/").split("?", 1)[0]
         if path == "/":
             self._send_bytes(200, ADMIN_HTML.encode("utf-8"), "text/html; charset=utf-8")
+            return
+        if path == "/api/proxy":
+            query = (self.path or "").split("?", 1)
+            pool_id = ""
+            if len(query) > 1:
+                for part in query[1].split("&"):
+                    key, _, value = part.partition("=")
+                    if key == "pool_id":
+                        pool_id = value
+                        break
+            payload = self._proxy_detail_payload(pool_id)
+            self._send_json(200 if payload.get("ok") else 404, payload)
             return
         if path == "/api/orders":
             self._send_json(200, self._orders_payload())

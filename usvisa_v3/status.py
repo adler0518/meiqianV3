@@ -21,6 +21,7 @@ STATUS_DEFAULTS = {
     "route": None, "route_verified": False,
     "egress_ip": None, "initial_egress_ip": None, "expected_egress_ip": None,
     "egress_country": None, "egress_checked_at": None, "egress_valid_until": None, "egress_state": None,
+    "egress_rtt_ms": None, "egress_error": None,
     "budget_expires_at": None, "lifetime_hard_cap_at": None, "run_elapsed_seconds": 0,
     "night_rest_active": False, "next_release_at": None, "next_release_post": None,
     "release_at": None, "last_release_at": None, "missed_release_at": None,

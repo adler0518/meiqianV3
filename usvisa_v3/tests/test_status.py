@@ -95,7 +95,8 @@ class StatusPublisherTests(StatusTestBase):
         self.assertIsNone(data["lifetime_hard_cap_at"])
         self.assertEqual(data["run_elapsed_seconds"], 0)
         for forbidden in ("members", "password", "security_answers", "otp", "proxy_password",
-                          "proxy_user", "USVISA_PASSWORD", "IPROYAL_PASS", "PROXY_PASS", "secret"):
+                          "proxy_user", "USVISA_PASSWORD", "IPROYAL_PASS", "PROXY_PASS",
+                          "KDL_PASS", "DECODO_PASS", "secret"):
             self.assertNotIn(forbidden, data)
         self.assertTrue(SECRET_MEMBER not in json.dumps(data, ensure_ascii=False))
         self.assertEqual(data["started_at"], data["updated_at"])

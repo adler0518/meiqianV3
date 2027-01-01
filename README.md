@@ -16,6 +16,14 @@ python3 -m usvisa_v3.admin_console --port 8765
 # 默认读取仓库根 instances.json，可用 --instances <path> 指定
 ```
 
+# 1. 查谁占着 8765
+lsof -nP -iTCP:8765 -sTCP:LISTEN
+
+# 2. 拿到 PID 后温和关闭（换成上面查到的数字）
+kill -INT <PID>
+
+
+
 - 仅监听 `127.0.0.1`；读取真实 `instances.json` / `config.json` / `secrets.env`（不再包含 Mock 订单，`ORD-20261230-1001/1002` 已删除）。
 - 列表与详情展示真实用户资料；详情中必填项带 `*` 号，缺项显示“待填写（必填）”，可在“资料维护”里修改/补充并保存回 `config.json` / `secrets.env`（0600）。
 - 登录密码与安全答案明文不会出现在接口/页面中（只显示“已设置/未设置”）。

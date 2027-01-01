@@ -82,7 +82,8 @@ class ConfigTestBase(unittest.TestCase):
               probes: dict | None = None, username: str | None = None,
               mutate=None, secrets_text: str | None = None,
               secrets_mode: int = 0o600, config_mode: int = 0o600,
-              redactor: Redactor | None = None):
+              redactor: Redactor | None = None, proxy_pool=None,
+              endpoint_selector=None):
         self.counter += 1
         name = name or f"cfg{self.counter}"
         root = self.tmp / name
@@ -125,7 +126,9 @@ class ConfigTestBase(unittest.TestCase):
         sec_path.write_text(secrets_text, encoding="utf-8")
         os.chmod(cfg_path, config_mode)
         os.chmod(sec_path, secrets_mode)
-        return load_config(cfg_path, sec_path, workdir, instance_id=name, redactor=redactor), cfg_path, sec_path
+        return load_config(cfg_path, sec_path, workdir, instance_id=name,
+                           redactor=redactor, proxy_pool=proxy_pool,
+                           endpoint_selector=endpoint_selector), cfg_path, sec_path
 
     def _assert_reject(self, keyword: str, **kwargs):
         with self.assertRaises(ConfigError) as ctx:
@@ -385,6 +388,205 @@ class ProxyConfigValidationTests(ConfigTestBase):
             self._load(secrets_text=f"USVISA_PASSWORD={PASSWORD}\nPROXY_USER=u\nIPROYAL_PASS={PROXY_BASE}\nBROKEN")
         self.assertNotIn(PASSWORD, str(ctx.exception))
         self.assertNotIn(PROXY_BASE, str(ctx.exception))
+
+
+class ProxyProviderTests(ConfigTestBase):
+    """多代理提供商选择：iproyal（默认）/ kdl（快代理 FPS）/ decodo。"""
+
+    def test_default_provider_iproyal_backward_compatible(self):
+        cfg, _, _ = self._load()
+        self.assertEqual(cfg.proxy.provider, "iproyal")
+        self.assertEqual(cfg.proxy.server, "geo.iproyal.com:12321")
+        self.assertTrue(cfg.proxy.password.startswith(PROXY_BASE + "_session-"))
+        self.assertIn("_country-us", cfg.proxy.password)
+        self.assertIn("_lifetime-180m", cfg.proxy.password)
+
+    def test_decodo_base_passes_session_suffix_and_default_gateway(self):
+        cfg, _, _ = self._load(
+            proxy={"provider": "decodo", "pass_mode": "base"},
+            secrets_text=(
+                f"USVISA_PASSWORD={PASSWORD}\nDECODO_USER=decodo-user\n"
+                f"DECODO_PASS=DECODO-BASE\n"
+            ),
+        )
+        self.assertEqual(cfg.proxy.provider, "decodo")
+        self.assertEqual(cfg.proxy.host, "gate.decodo.com")
+        self.assertEqual(cfg.proxy.port, 7000)
+        self.assertEqual(cfg.proxy.user, "decodo-user")
+        self.assertTrue(cfg.proxy.password.startswith("DECODO-BASE_session-"))
+        self.assertIn("_country-us", cfg.proxy.password)
+        self.assertIn("_lifetime-180m", cfg.proxy.password)
+
+    def test_decodo_assembled_free_gateway_with_expected_ip(self):
+        cfg, _, _ = self._load(
+            proxy={"provider": "decodo", "pass_mode": "assembled", "expected_ip": "192.177.124.194"},
+            secrets_text=(
+                f"USVISA_PASSWORD={PASSWORD}\nDECODO_USER=spqxec644g\n"
+                f"DECODO_PASS=jb3Yl~llR79SjnG9zg\nDECODO_SERVER=dc.decodo.com:10001\n"
+            ),
+        )
+        self.assertEqual(cfg.proxy.server, "dc.decodo.com:10001")
+        self.assertEqual(cfg.proxy.password, "jb3Yl~llR79SjnG9zg")
+        self.assertEqual(cfg.proxy.expected_ip, "192.177.124.194")
+        self.assertFalse(cfg.proxy.dynamic_gateway)
+
+    def test_kdl_dynamic_gateway_requires_explicit_server(self):
+        cfg, _, _ = self._load(
+            proxy={"provider": "kdl"},
+            secrets_text=(
+                f"USVISA_PASSWORD={PASSWORD}\nKDL_USER=kdl-user\n"
+                f"KDL_PASS=KDL-SECRET\nKDL_SERVER=abc.kdlfps.com:12321\n"
+            ),
+        )
+        self.assertEqual(cfg.proxy.provider, "kdl")
+        self.assertEqual(cfg.proxy.server, "abc.kdlfps.com:12321")
+        self.assertEqual(cfg.proxy.user, "kdl-user")
+        self.assertEqual(cfg.proxy.password, "KDL-SECRET")
+        self.assertTrue(cfg.proxy.dynamic_gateway)
+        # 缺少网关地址必须拒绝（快代理动态网关无默认端口）
+        self._assert_reject("KDL_SERVER", proxy={"provider": "kdl"}, secrets_text=(
+            f"USVISA_PASSWORD={PASSWORD}\nKDL_USER=u\nKDL_PASS=p\n"
+        ))
+        # 缺少凭据必须拒绝
+        self._assert_reject("KDL_USER", proxy={"provider": "kdl"}, secrets_text=(
+            f"USVISA_PASSWORD={PASSWORD}\nKDL_SERVER=abc.kdlfps.com:12321\n"
+        ))
+
+    def test_provider_via_env_and_invalid_value_rejected(self):
+        cfg, _, _ = self._load(
+            secrets_text=(
+                f"USVISA_PASSWORD={PASSWORD}\nPROXY_PROVIDER=decodo\n"
+                f"DECODO_USER=du\nDECODO_PASS=dp\n"
+            ),
+        )
+        self.assertEqual(cfg.proxy.provider, "decodo")
+        # 空/缺省回退默认 iproyal（宽松兼容），大小写归一化；仅非空非法值拒绝
+        for bad in ("moon", "123", 123):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ConfigError) as ctx:
+                    self._load(proxy={"provider": bad})
+                self.assertIn("provider", str(ctx.exception))
+
+    def test_decodo_missing_credentials_rejected(self):
+        self._assert_reject("DECODO_USER", proxy={"provider": "decodo", "pass_mode": "base"},
+                            secrets_text=f"USVISA_PASSWORD={PASSWORD}\nDECODO_PASS=x\n")
+        self._assert_reject("DECODO_PASS", proxy={"provider": "decodo", "pass_mode": "assembled"},
+                            secrets_text=f"USVISA_PASSWORD={PASSWORD}\nDECODO_USER=u\n")
+
+    def test_provider_secrets_redacted(self):
+        red = Redactor()
+        cfg, _, _ = self._load(
+            proxy={"provider": "kdl"},
+            secrets_text=(
+                f"USVISA_PASSWORD={PASSWORD}\nKDL_USER=kdl-user\n"
+                f"KDL_PASS=KDL-SECRET-very-secret\nKDL_SERVER=abc.kdlfps.com:12321\n"
+            ),
+            redactor=red,
+        )
+        self.assertNotIn("KDL-SECRET-very-secret", repr(cfg.proxy))
+        self.assertNotIn("KDL-SECRET-very-secret", str(cfg))
+        self.assertIn("[REDACTED]", red.text(f"pw=KDL-SECRET-very-secret"))
+
+
+POOL_FIXTURE = {
+    "decodo-test": {"id": "decodo-test", "label": "Decodo 池", "provider": "decodo",
+                    "country": "us", "note": "固定端口平台", "endpoints": [
+        {"server": "dc.decodo.com:10001", "user": "pool-u", "pass": "POOL-SECRET", "pass_mode": "assembled"},
+        {"server": "dc.decodo.com:10002", "user": "pool-u2", "pass": "POOL-SECRET2", "pass_mode": "assembled"},
+    ]},
+    "iproyal-test": {"id": "iproyal-test", "label": "IPRoyal 池", "provider": "iproyal",
+                     "country": "us", "note": "", "endpoints": [
+        {"server": "", "user": "ipool", "pass": "IPO-PASS", "pass_mode": "base"},
+    ]},
+}
+
+
+class ProxyPoolTests(ConfigTestBase):
+    """代理池（pool_id 选平台）：具体出口在每次 run 启动时从 endpoints 中选择。"""
+
+    def test_pool_endpoint_selected_at_runtime(self):
+        cfg, _, _ = self._load(proxy={"pool_id": "decodo-test"}, proxy_pool=POOL_FIXTURE,
+                               endpoint_selector=lambda n: 0)
+        self.assertEqual(cfg.proxy.provider, "decodo")
+        self.assertEqual(cfg.proxy.server, "dc.decodo.com:10001")
+        self.assertEqual(cfg.proxy.user, "pool-u")
+        self.assertEqual(cfg.proxy.password, "POOL-SECRET")
+        self.assertEqual(cfg.proxy.pool_id, "decodo-test")
+        self.assertEqual(cfg.proxy.endpoint_index, 0)
+        self.assertFalse(cfg.proxy.dynamic_gateway)
+        # 同一平台第二次 run 可选另一条出口
+        cfg2, _, _ = self._load(proxy={"pool_id": "decodo-test"}, proxy_pool=POOL_FIXTURE,
+                                endpoint_selector=lambda n: 1)
+        self.assertEqual(cfg2.proxy.server, "dc.decodo.com:10002")
+        self.assertEqual(cfg2.proxy.endpoint_index, 1)
+
+    def test_pool_iproyal_base_builds_sticky_suffix_with_default_gateway(self):
+        cfg, _, _ = self._load(proxy={"pool_id": "iproyal-test"}, proxy_pool=POOL_FIXTURE,
+                               endpoint_selector=lambda n: 0)
+        # 池出口 server 为空 → 使用 IPRoyal 默认网关
+        self.assertEqual(cfg.proxy.server, "geo.iproyal.com:12321")
+        self.assertEqual(cfg.proxy.user, "ipool")
+        self.assertTrue(cfg.proxy.password.startswith("IPO-PASS_session-"))
+        self.assertIn("_country-us", cfg.proxy.password)
+
+    def test_pool_missing_entry_or_unloaded_pool_rejected(self):
+        self._assert_reject("缺少条目", proxy={"pool_id": "nope"}, proxy_pool=POOL_FIXTURE)
+        self._assert_reject("未加载", proxy={"pool_id": "decodo-test"})
+
+    def test_pool_entry_country_override_and_validation(self):
+        pool = dict(POOL_FIXTURE)
+        pool["iproyal-test"] = dict(pool["iproyal-test"], country="ca")
+        cfg, _, _ = self._load(proxy={"pool_id": "iproyal-test"}, proxy_pool=pool,
+                               endpoint_selector=lambda n: 0)
+        self.assertIn("_country-ca", cfg.proxy.password)
+        bad_pool = dict(POOL_FIXTURE)
+        bad_pool["decodo-test"] = dict(bad_pool["decodo-test"], provider="moon")
+        self._assert_reject("provider", proxy={"pool_id": "decodo-test"}, proxy_pool=bad_pool)
+        # 选择器返回越界下标拒绝
+        self._assert_reject("非法下标", proxy={"pool_id": "decodo-test"},
+                            proxy_pool=POOL_FIXTURE, endpoint_selector=lambda n: 9)
+
+    def test_pool_secret_redacted(self):
+        red = Redactor()
+        cfg, _, _ = self._load(proxy={"pool_id": "decodo-test"}, proxy_pool=POOL_FIXTURE,
+                               endpoint_selector=lambda n: 0, redactor=red)
+        self.assertNotIn("POOL-SECRET", repr(cfg.proxy))
+        self.assertNotIn("POOL-SECRET", str(cfg))
+        self.assertIn("[REDACTED]", red.text("POOL-SECRET"))
+
+    def test_load_proxy_pool_file_validation(self):
+        from usvisa_v3.proxy import load_proxy_pool
+        pool_path = self.tmp / "proxies.json"
+        pool_path.write_text(json.dumps({"version": 1, "proxies": [
+            {"id": "a", "label": "A", "provider": "iproyal", "endpoints": [
+                {"server": "", "user": "u", "pass": "p"}]},
+            {"id": "b", "label": "B", "provider": "decodo", "endpoints": [
+                {"server": "dc.decodo.com:10001", "user": "u2", "pass": "p2", "pass_mode": "assembled"}]},
+        ]}, ensure_ascii=False), encoding="utf-8")
+        os.chmod(pool_path, 0o600)
+        pool = load_proxy_pool(pool_path)
+        self.assertEqual(set(pool), {"a", "b"})
+        self.assertEqual(pool["a"]["endpoints"][0]["server"], "")
+        # 权限不合规拒绝
+        os.chmod(pool_path, 0o644)
+        with self.assertRaises(ProxyError):
+            load_proxy_pool(pool_path)
+        os.chmod(pool_path, 0o600)
+        # 重复 ID 拒绝
+        pool_path.write_text(json.dumps({"version": 1, "proxies": [
+            {"id": "a", "label": "A", "endpoints": [{}]},
+            {"id": "a", "label": "A2", "endpoints": [{}]},
+        ]}, ensure_ascii=False), encoding="utf-8")
+        with self.assertRaises(ProxyError) as ctx:
+            load_proxy_pool(pool_path)
+        self.assertIn("重复", str(ctx.exception))
+        # 版本/结构/空 endpoints 非法拒绝
+        for bad in ({"version": 2, "proxies": []}, {"version": 1, "proxies": []},
+                    {"proxies": [{"id": "a"}]},
+                    {"version": 1, "proxies": [{"id": "a", "endpoints": []}]}):
+            pool_path.write_text(json.dumps(bad, ensure_ascii=False), encoding="utf-8")
+            with self.assertRaises(ProxyError):
+                load_proxy_pool(pool_path)
 
 
 class NightAndProbeGateTests(ConfigTestBase):

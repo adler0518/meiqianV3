@@ -11,7 +11,7 @@ def _usage() -> str:
     return (
         "用法:\n"
         "  python -m usvisa_v3 --instances <instances.json> [--active-dir <dir>]\n"
-        "  python -m usvisa_v3 --config <config.json> --secrets <secrets.env> [--workdir <dir>] [--active-dir <dir>]\n"
+        "  python -m usvisa_v3 --config <config.json> --secrets <secrets.env> [--workdir <dir>] [--proxy-pool <proxies.json>] [--active-dir <dir>]\n"
         "  python -m usvisa_v3 --worker --instances <instances.json> --instance <id> [--active-dir <dir>]\n"
         "  python -m usvisa_v3 status --instances <instances.json> [--watch] [--port <port>] [--active-dir <dir>]\n"
         "  python -m usvisa_v3 status --workdir <dir> [--watch] [--port <port>] [--active-dir <dir>]"
@@ -25,7 +25,7 @@ def _parse(argv: list[str]):
         return _parse_status(argv[1:])
     opts: dict[str, str | bool] = {}
     bools = {"worker"}
-    values = {"instances", "config", "secrets", "workdir", "active-dir", "instance"}
+    values = {"instances", "config", "secrets", "workdir", "active-dir", "instance", "proxy-pool"}
     i = 0
     while i < len(argv):
         token = argv[i]
@@ -135,6 +135,9 @@ def main(argv: list[str] | None = None) -> int:
     if "instance" in opts:
         print("参数错误: --instance 仅用于 --worker", file=sys.stderr)
         return 1
+    if "proxy-pool" in opts:
+        print("参数错误: --proxy-pool 仅用于单实例模式", file=sys.stderr)
+        return 1
     if "instances" in opts:
         if "config" in opts or "secrets" in opts or "workdir" in opts:
             print("参数错误: --instances 不能与 --config/--secrets/--workdir 混用", file=sys.stderr)
@@ -149,7 +152,8 @@ def main(argv: list[str] | None = None) -> int:
         workdir = str(opts.get("workdir") or REPO_ROOT)
         try:
             from .main_loop import run_single
-            return run_single(str(opts["config"]), str(opts["secrets"]), workdir, active_dir)
+            return run_single(str(opts["config"]), str(opts["secrets"]), workdir, active_dir,
+                              proxy_pool_path=opts.get("proxy-pool"))
         except Exception as exc:
             print(f"单实例启动失败: {type(exc).__name__}", file=sys.stderr)
             return 1

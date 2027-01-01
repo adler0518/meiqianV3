@@ -10,6 +10,7 @@ from pathlib import Path
 from .config import Config, ConfigError, load_config
 from .paths import safe_realpath, validate_private_mode
 from .probes import member_fingerprint, session_fingerprint
+from .proxy import ProxyError, load_proxy_pool
 
 ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
 
@@ -56,7 +57,7 @@ def _resolve(master_dir: Path, value: str) -> Path:
     return path
 
 
-def load_master(master_path: str | Path) -> tuple[Path, Path, list[InstanceSpec], list[str]]:
+def load_master(master_path: str | Path) -> tuple[Path, Path, list[InstanceSpec], list[str], Path | None]:
     master = Path(master_path)
     errors: list[str] = []
     try:
@@ -69,6 +70,14 @@ def load_master(master_path: str | Path) -> tuple[Path, Path, list[InstanceSpec]
     if (not isinstance(raw, dict) or type(raw.get("version")) is not int
             or raw.get("version") != 1):
         raise MasterConfigError("instances.json version 必须为 1")
+    # 顶层可选 proxy_pool 字段：指向代理池文件（相对 master 目录）
+    proxy_pool_path: Path | None = None
+    pool_raw = raw.get("proxy_pool")
+    if pool_raw is not None:
+        if not isinstance(pool_raw, str) or not pool_raw.strip():
+            errors.append("instances.json 的 proxy_pool 必须为非空字符串路径")
+        else:
+            proxy_pool_path = _resolve(master_dir, pool_raw.strip())
     items = raw.get("instances")
     if not isinstance(items, list) or not items:
         raise MasterConfigError("instances.json 的 instances 必须为非空列表")
@@ -127,7 +136,20 @@ def load_master(master_path: str | Path) -> tuple[Path, Path, list[InstanceSpec]
         errors.append("至少需要 1 个 enabled=true 的实例")
     if not specs and not errors:
         errors.append("没有合法实例条目")
-    return master_real, master_dir, specs, errors
+    return master_real, master_dir, specs, errors, proxy_pool_path
+
+
+def load_master_pool(master_path: str | Path) -> dict[str, dict]:
+    """从 instances.json 顶层 proxy_pool 字段加载代理池；未配置时返回空池。"""
+    _, _, _, errors, pool_path = load_master(master_path)
+    if errors:
+        raise MasterConfigError("；".join(errors))
+    if pool_path is None:
+        return {}
+    try:
+        return load_proxy_pool(pool_path)
+    except ProxyError as exc:
+        raise MasterConfigError(str(exc)) from exc
 
 
 def _is_inside(child: Path, parent: Path) -> bool:
@@ -139,8 +161,15 @@ def _is_inside(child: Path, parent: Path) -> bool:
 
 
 def preflight(master_path: str | Path) -> PreflightResult:
-    master, master_dir, specs, errors = load_master(master_path)
+    master, master_dir, specs, errors, proxy_pool_path = load_master(master_path)
     result = PreflightResult(master_path=master, master_dir=master_dir, specs=specs, errors=list(errors))
+    proxy_pool: dict[str, dict] = {}
+    if proxy_pool_path is not None and not errors:
+        try:
+            proxy_pool = load_proxy_pool(proxy_pool_path)
+        except ProxyError as exc:
+            result.errors.append(f"代理池加载失败: {exc}")
+            proxy_pool = {}
     enabled_specs = [spec for spec in specs if spec.enabled]
     # 静态路径与权限检查（不读业务配置）
     for spec in enabled_specs:
@@ -176,7 +205,7 @@ def preflight(master_path: str | Path) -> PreflightResult:
             continue
         try:
             cfg = load_config(spec.config_real, spec.secrets_real, spec.workdir_real,
-                              instance_id=spec.id)
+                              instance_id=spec.id, proxy_pool=proxy_pool)
             loaded.append(LoadedInstance(spec=spec, config=cfg))
         except (ConfigError, ValueError, OSError) as exc:
             result.errors.append(f"[{spec.id}] 配置/探针校验失败: {exc}")
@@ -214,7 +243,7 @@ def preflight(master_path: str | Path) -> PreflightResult:
 
 
 def find_instance(master_path: str | Path, instance_id: str) -> InstanceSpec:
-    master, master_dir, specs, errors = load_master(master_path)
+    master, master_dir, specs, errors, _pool_path = load_master(master_path)
     for spec in specs:
         if spec.id == instance_id:
             if not spec.enabled:

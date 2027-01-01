@@ -1,6 +1,7 @@
 # Local instance configs & secrets (never commit)
 instances/
 instances.json
+proxies.json
 secrets.env
 *.env
 !*.env.example
