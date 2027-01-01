@@ -590,11 +590,13 @@ class ObserveAndWaitTests(unittest.TestCase):
 
     def test_dialog_handler_accepts_alert_dismisses_confirm_and_logs(self):
         callbacks = {}
+        immediate_flags = {}
         cdp_calls = []
 
         class _Driver:
-            def set_callback(self, event, fn):
+            def set_callback(self, event, fn, immediate=False):
                 callbacks[event] = fn
+                immediate_flags[event] = immediate
 
         class _Raw:
             _driver = _Driver()
@@ -608,6 +610,7 @@ class ObserveAndWaitTests(unittest.TestCase):
         self.assertTrue(page.install_dialog_handler(lambda level, msg: logs.append((level, msg))))
         self.assertFalse(page.install_dialog_handler(lambda level, msg: logs.append((level, msg))))
         self.assertIn("Page.javascriptDialogOpening", callbacks)
+        self.assertTrue(immediate_flags["Page.javascriptDialogOpening"])
 
         callbacks["Page.javascriptDialogOpening"](
             type="alert",

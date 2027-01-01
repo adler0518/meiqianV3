@@ -247,6 +247,14 @@ class Page:
                 run_cdp("Page.handleJavaScriptDialog", accept=accept)
             except Exception:
                 pass
+            try:
+                if hasattr(self.raw_page, "_has_alert"):
+                    self.raw_page._has_alert = False
+                alert_obj = getattr(self.raw_page, "_alert", None)
+                if alert_obj is not None and hasattr(alert_obj, "activated"):
+                    alert_obj.activated = False
+            except Exception:
+                pass
             if callable(log_fn):
                 display_msg = msg if len(msg) <= 120 else (msg[:117] + "...")
                 action_word = "已自动确认关闭" if accept else "已自动取消关闭"
@@ -256,7 +264,10 @@ class Page:
                     pass
 
         try:
-            driver.set_callback("Page.javascriptDialogOpening", _on_dialog)
+            try:
+                driver.set_callback("Page.javascriptDialogOpening", _on_dialog, immediate=True)
+            except TypeError:
+                driver.set_callback("Page.javascriptDialogOpening", _on_dialog)
             self._dialog_watching = True
             return True
         except Exception:

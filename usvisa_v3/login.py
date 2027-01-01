@@ -64,10 +64,18 @@ class LoginDecision:
     sample: dict | None = None
 
 
-LOGIN_WAIT_SECONDS = 30.0
+LOGIN_WAIT_SECONDS = 60.0
+LOGIN_PROGRESS_LOG_INTERVAL = 8.0
 TERMS_SUBMIT_WAIT_SECONDS = 45.0
 TERMS_LEAVE_WAIT_SECONDS = 60.0
 DISCONNECT_CHECK_KINDS = {"login_form"}
+
+
+def _short_url(url: str) -> str:
+    url = str(url or "").strip()
+    if len(url) <= 100:
+        return url
+    return url[:97] + "..."
 
 
 class LoginMachine:
@@ -86,6 +94,64 @@ class LoginMachine:
         self._loading_since: float | None = None
         self._last_sample: dict | None = None
         self._wait_source: str = ""
+        self._wait_entered_mono: float | None = None
+        self._wait_last_url: str = ""
+        self._wait_last_progress_log: float | None = None
+
+    def _raw_url_title(self) -> tuple[str, str]:
+        raw = getattr(self.page, "raw_page", None)
+        if raw is None:
+            return "", ""
+        url = ""
+        title = ""
+        try:
+            val = getattr(raw, "url", "")
+            if isinstance(val, str):
+                url = val.strip()
+        except Exception:
+            url = ""
+        try:
+            t = getattr(raw, "title", None)
+            val = t() if callable(t) else t
+            if isinstance(val, str):
+                title = " ".join(val.split()).strip()
+        except Exception:
+            title = ""
+        return url, title
+
+    def _enter_wait_login(self, source: str, now: float) -> None:
+        self.phase = "wait_login"
+        self._wait_source = source
+        self.wait_started_mono = now
+        self._wait_entered_mono = now
+        url, _ = self._raw_url_title()
+        self._wait_last_url = url
+        self._wait_last_progress_log = now
+
+    def _track_wait_progress(self, now: float) -> None:
+        url, title = self._raw_url_title()
+        if url and self._wait_last_url and url != self._wait_last_url:
+            self._wait_last_url = url
+            # URL 发生变化说明浏览器正在跳转（有实质进展），重置无响应超时计时
+            self.wait_started_mono = now
+            self._wait_last_progress_log = now
+            title_part = f" | {title[:40]}" if title else ""
+            self._log_info(f"登录进展：页面已跳转至 {_short_url(url)}{title_part}，等待页面就绪")
+            return
+        if url and not self._wait_last_url:
+            self._wait_last_url = url
+        if self._wait_entered_mono is None:
+            self._wait_entered_mono = self.wait_started_mono if self.wait_started_mono is not None else now
+        if self._wait_last_progress_log is None:
+            self._wait_last_progress_log = now
+            return
+        if now - self._wait_last_progress_log >= LOGIN_PROGRESS_LOG_INTERVAL:
+            elapsed = max(1, int(now - self._wait_entered_mono))
+            self._wait_last_progress_log = now
+            if url:
+                self._log_info(f"登录进展：等待页面响应（已 {elapsed} 秒，当前页面：{_short_url(url)}）")
+            else:
+                self._log_info(f"登录进展：等待页面响应（已 {elapsed} 秒）")
 
     def _now(self) -> float:
         import time
@@ -157,6 +223,7 @@ class LoginMachine:
             outcome = self._dispatch(sample, now)
             return LoginDecision(outcome, sample)
         if self.phase == "wait_login":
+            self._track_wait_progress(now)
             sample = self.inspect()
             if sample is None:
                 if self.wait_started_mono is not None and now - self.wait_started_mono > LOGIN_WAIT_SECONDS:
@@ -165,7 +232,7 @@ class LoginMachine:
             kind = sample.get("kind")
             if kind in {"loading", "unknown"}:
                 if self.wait_started_mono is not None and now - self.wait_started_mono > LOGIN_WAIT_SECONDS:
-                    return LoginDecision(self._pause("login_stalled", "登录提交后 30 秒无进展"), sample)
+                    return LoginDecision(self._pause("login_stalled", f"登录提交后 {int(LOGIN_WAIT_SECONDS)} 秒无进展"), sample)
                 return LoginDecision(LoginOutcome("wait", detail="等待登录响应"), sample)
             if kind == "login_form":
                 error_kind = sample.get("error_kind") or ""
@@ -179,11 +246,14 @@ class LoginMachine:
                 if sample.get("kba_error"):
                     return LoginDecision(self._pause("kba_rejected", "安全答案被拒绝"), sample)
                 if self.wait_started_mono is not None and now - self.wait_started_mono > LOGIN_WAIT_SECONDS:
-                    return LoginDecision(self._pause("login_stalled", "安全答案提交后 30 秒无进展"), sample)
+                    return LoginDecision(self._pause("login_stalled", f"安全答案提交后 {int(LOGIN_WAIT_SECONDS)} 秒无进展"), sample)
                 return LoginDecision(LoginOutcome("wait", detail="等待安全答案结果"), sample)
             # 已进入 KBA/条款/验证码/首页/日历/落地页等：重新分派
             self.phase = "dispatch"
             self._wait_source = ""
+            self._wait_entered_mono = None
+            self._wait_last_url = ""
+            self._wait_last_progress_log = None
             outcome = self._dispatch(sample, now)
             return LoginDecision(outcome, sample)
         if self.phase.startswith("terms"):
@@ -270,9 +340,7 @@ class LoginMachine:
                 return self._manual("email_otp", "官网要求邮箱验证码，需要人工完成")
             return self._manual("cf_challenge", "官网正在进行安全验证，需要人工完成")
         if kind == "clicked":
-            self.phase = "wait_login"
-            self._wait_source = "login_form"
-            self.wait_started_mono = now
+            self._enter_wait_login("login_form", now)
             self._log_info("登录操作结果：已提交账号密码，等待站点响应")
             return LoginOutcome("wait", detail="已提交账号，等待登录")
         if kind == "changed":
@@ -313,9 +381,7 @@ class LoginMachine:
             return LoginOutcome("wait", detail="安全问题页已重绘，重新检查一次")
         if kind == "clicked":
             self._kba_redraw_used = False
-            self.phase = "wait_login"
-            self._wait_source = "kba"
-            self.wait_started_mono = now
+            self._enter_wait_login("kba", now)
             self._log_info("登录操作结果：已提交安全答案，等待站点响应")
             return LoginOutcome("wait", detail="已提交安全答案，等待登录")
         return LoginOutcome("wait", detail="等待安全答案提交")

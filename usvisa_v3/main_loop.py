@@ -1364,10 +1364,12 @@ class InstanceRunner:
                 applied_tz = None
         install_dlg = getattr(self._page, "install_dialog_handler", None)
         if callable(install_dlg):
+            dlg_ok = False
             try:
-                install_dlg(self._emit)
+                dlg_ok = bool(install_dlg(self._emit))
             except Exception:
-                pass
+                dlg_ok = False
+            self._emit("INFO", f"启动自检：浏览器原生弹窗自动处理{'已启用' if dlg_ok else '未启用'}")
         fp_fn = getattr(self._page, "env_fingerprint", None)
         fp = {}
         if callable(fp_fn):
@@ -2740,6 +2742,8 @@ class InstanceRunner:
                     pass
         human_pause = describe_pause_action(req.reason, self._paused_message, req.policy)
         ctx_hint = page_context_hint(self._page)
+        self._paused_last_ctx = ctx_hint
+        self._paused_last_ctx_check = self._mono()
         if self._status is not None:
             try:
                 self._status.set_state("PAUSED", step="paused",
@@ -2795,6 +2799,12 @@ class InstanceRunner:
                 if greq.reason != req.reason or greq.detail != req.detail or greq.policy != req.policy:
                     req = greq
                     self._enter_pause(req)
+            if now - getattr(self, "_paused_last_ctx_check", 0.0) >= 2.0:
+                self._paused_last_ctx_check = now
+                new_ctx = page_context_hint(self._page)
+                if new_ctx and new_ctx != getattr(self, "_paused_last_ctx", ""):
+                    self._paused_last_ctx = new_ctx
+                    self._emit("INFO", f"暂停期间检测到页面变化（{new_ctx}）")
             self._refresh_status()
 
             if do_recheck:

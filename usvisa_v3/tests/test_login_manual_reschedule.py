@@ -435,6 +435,46 @@ class LoginMachineTests(unittest.TestCase):
         self.assertFalse(self.machine.login_retry_used)
         self.assertIsInstance(self.machine.terms, TermsState)
 
+    def test_wait_login_url_change_resets_timeout_and_logs_progress(self):
+        logs = []
+
+        class _Raw:
+            url = "https://atlasauth.b2clogin.com/sign_in"
+
+            def title(self):
+                return "Sign In"
+
+        self.page.raw_page = _Raw()
+        self.machine = LoginMachine(
+            self.page, self.cfg,
+            log_fn=lambda lv, msg: logs.append((lv, msg)),
+            mono=lambda: self.now,
+        )
+        self.now = 100.0
+        self.machine._enter_wait_login("kba", self.now)
+        self.page.login_results = [None, None, None, {"kind": "home", "authenticated": True}]
+
+        # 10s 后打印周期性等待进度
+        self.now = 110.0
+        self.assertEqual(self.machine.step().outcome.kind, "wait")
+        self.assertTrue(any("等待页面响应" in msg for _, msg in logs))
+
+        # 50s 时页面已跳到主页：重置超时计时并立刻打跳转日志
+        self.now = 150.0
+        self.page.raw_page.url = "https://www.usvisascheduling.com/zh-CN/"
+        self.page.raw_page.title = lambda: "签证申请首页"
+        self.assertEqual(self.machine.step().outcome.kind, "wait")
+        self.assertEqual(self.machine.wait_started_mono, 150.0)
+        self.assertTrue(any("页面已跳转至 https://www.usvisascheduling.com/zh-CN/" in msg for _, msg in logs))
+
+        # 185s（距初始提交已 85s，但距跳转仅 35s < 60s）不应误判 login_stalled
+        self.now = 185.0
+        self.assertEqual(self.machine.step().outcome.kind, "wait")
+
+        # 首页就绪 -> authenticated
+        self.now = 186.0
+        self.assertEqual(self.machine.step().outcome.kind, "authenticated")
+
     def test_resume_and_reset(self):
         self.machine.login_retry_used = True
         self.page.login_results = [{"kind": "home", "authenticated": True}]
