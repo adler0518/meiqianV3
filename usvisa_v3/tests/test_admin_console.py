@@ -355,7 +355,8 @@ class RealStoreTests(unittest.TestCase):
                     "=== [2026-12-31T22:48:58+08:00] 控制台启动 worker（立即开始）===\n"
                     "2026-12-31T22:48:58+08:00 [gj_shanghai] STRONG 启动自检失败：Chrome 不可用\n"
                     "=== [2026-12-31T23:09:22+08:00] 控制台启动 worker（立即开始）===\n"
-                    "2026-12-31T23:09:26+08:00 [gj_shanghai] INFO stage 启动自检：出口 IP 67.165.3.123（US）已确认\n",
+                    "2026-12-31T23:09:26+08:00 [gj_shanghai] INFO stage 启动自检：出口 IP 67.165.3.123（US）已确认\n"
+                    "2026-12-31T23:09:56+08:00 [gj_shanghai] STRONG 重复提醒：人工验证：Cloudflare 安全验证\n",
                     encoding="utf-8")
                 store = ac.RealAdminStore(master)
                 order = store.snapshot()[0]
@@ -370,10 +371,11 @@ class RealStoreTests(unittest.TestCase):
                 self.assertEqual(order["egress_country"], "US")
                 self.assertEqual(order["manual_reason"], "cf_challenge")
                 self.assertEqual(order["clock_uncertainty_ms"], 755.6)
-                # 日志只保留最后一次启动之后的内容（不混入旧失败运行）
+                # 日志只保留最后一次启动之后的内容（不混入旧失败运行、不展示重复提醒刷屏、精简为 HH:MM:SS）
                 self.assertEqual(order["worker_log_tail"][0],
                                  "=== [2026-12-31T23:09:22+08:00] 控制台启动 worker（立即开始）===")
-                self.assertTrue(any("INFO stage" in line for line in order["worker_log_tail"]))
+                self.assertIn("23:09:26  启动自检：出口 IP 67.165.3.123（US）已确认", order["worker_log_tail"])
+                self.assertFalse(any("重复提醒" in line for line in order["worker_log_tail"]))
                 self.assertFalse(any("Chrome 不可用" in line for line in order["worker_log_tail"]))
 
     def test_status_process_alive_checks_pid_and_create_time(self):

@@ -30,6 +30,7 @@ CHROME_ARGS = (
     "--disable-breakpad",
     "--disable-blink-features=AutomationControlled",
     "--disable-quic",
+    "--disable-features=Translate",
 )
 DEFAULT_CHROME_BIN = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
 CALENDAR_TERMINAL_KINDS = {
@@ -131,6 +132,7 @@ class ChromeLauncher:
         options.set_pref("credentials_enable_service", False)
         options.set_pref("profile.password_manager_enabled", False)
         options.set_pref("profile.password_manager_leak_detection", False)
+        options.set_pref("translate.enabled", False)
         return options
 
     def launch(self, profile_dir, relay_port: int, *, guard=None, clock=None,

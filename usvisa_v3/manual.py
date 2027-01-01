@@ -21,18 +21,34 @@ REASON_TEXT = {
 }
 
 
+def _fmt_remain(remain: int) -> str:
+    remain = max(0, int(remain))
+    if remain < 3600:
+        return f"{remain // 60} 分 {remain % 60} 秒"
+    days, rem = divmod(remain, 86400)
+    hours, rem = divmod(rem, 3600)
+    minutes = rem // 60
+    parts = []
+    if days:
+        parts.append(f"{days} 天")
+    if days or hours:
+        parts.append(f"{hours} 小时")
+    parts.append(f"{minutes} 分")
+    return " ".join(parts)
+
+
 def format_countdown(now_lb: datetime, release=None, *, posts=(), overrides=None,
                      window_seconds: float = 30.0) -> str:
-    """按模板输出倒计时：距放号（<post> HH:MM）还有 X 分 Y 秒；已过/无则距下次放号还有…"""
+    """按模板输出倒计时：距放号（<post> HH:MM）还有 X 分 Y 秒；超过 1 小时显示天/小时/分。"""
     if release is not None and release.at > now_lb:
         remain = int(max(0, (release.at - now_lb).total_seconds()))
         hhmm = release.at.astimezone(CHINA).strftime("%H:%M")
-        return f"距放号（{release.post} {hhmm}）还有 {remain // 60} 分 {remain % 60} 秒"
+        return f"距放号（{release.post} {hhmm}）还有 {_fmt_remain(remain)}"
     found = next_release_for_start(now_lb, posts, overrides, window_seconds) if posts else None
     if found is not None:
         _, rel = found
         remain = int(max(0, (rel.at - now_lb).total_seconds()))
-        return f"距下次放号还有 {remain // 60} 分 {remain % 60} 秒"
+        return f"距下次放号还有 {_fmt_remain(remain)}"
     return "距下次放号还有 --"
 
 
@@ -175,8 +191,26 @@ class ManualController:
                 pass
         self._emit("manual_resumed", {"event_id": event_id})
 
+    def _challenge_still_active_lightweight(self) -> bool:
+        """在 Cloudflare/安全验证页等待人工通过期间，仅读取页面标题元数据，不向页面注入 JS 以免触发 Turnstile 循环。"""
+        if not self.active or self.reason not in {"cf_challenge", "first_screen_challenge", "challenge", "site_challenge"}:
+            return False
+        raw = getattr(self.page, "raw", None)
+        if raw is None:
+            return False
+        try:
+            title = str(getattr(raw, "title", "") or "").strip().lower()
+        except Exception:
+            return False
+        if not title:
+            return False
+        markers = ("just a moment", "请稍候", "attention required", "checking your browser", "安全验证")
+        return any(m in title for m in markers)
+
     def poll(self, login_machine=None, inspect_calendar=None, rule=None) -> ManualPoll:
         """只读观察当前页面是否已经人工恢复；不做任何点击/填写。"""
+        if self._challenge_still_active_lightweight():
+            return ManualPoll("manual", self.reason, self.detail)
         login_sample = None
         if login_machine is not None:
             try:

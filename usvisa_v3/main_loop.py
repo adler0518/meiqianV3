@@ -583,7 +583,7 @@ class InstanceRunner:
     def _check_stop(self) -> None:
         reason = self._poll_stop()
         if reason:
-            self._emit("INFO", f"stop_requested reason={reason}")
+            self._emit("INFO", f"收到停止指令（{reason}），准备退出")
             raise _StopReq(self._stop_code(reason), reason, None, "STOPPED", None)
 
     def _consume_enter_ack(self) -> bool:
@@ -814,7 +814,7 @@ class InstanceRunner:
             self.instance_id,
             runtime=self.cfg.runtime,
             notify_fn=self.deps.notify_fn,
-            log_fn=self._emit,
+            log_fn=self._evidence.log if self._evidence is not None else None,
             event_fn=self._event,
             terminal_fn=self.deps.terminal_fn or self._terminal_line,
             is_night=self._night_now,
@@ -1095,7 +1095,11 @@ class InstanceRunner:
                 self._status.update(relay_alive=True)
             except Exception:
                 pass
-        self._stage(f"启动自检：本地代理转发已启动（端口 {port}），正在经代理申请出口 IP 并采样（第 1/2 次）")
+        mode_label = "每次启动新会话" if cfg.proxy.session == "per_run" else f"固定会话({cfg.proxy.fixed_session})"
+        self._stage(
+            f"代理已启动：本地转发 127.0.0.1:{port} -> 上游 {cfg.proxy.server}"
+            f"（策略：{mode_label}，会话 ID：{cfg.proxy.sid}，单次最长 {cfg.proxy.max_session_minutes} 分钟），正在采样出口 IP…"
+        )
 
         # 9 出口启动自检
         self._check_stop()
@@ -1141,7 +1145,9 @@ class InstanceRunner:
         want_country = str(getattr(cfg.proxy, "country", "") or "").lower()
         if country and want_country and str(country).lower() != want_country:
             self._emit("WARNING", f"egress_country_mismatch expected={want_country} got={country}")
-        self._stage(f"启动自检：出口 IP {initial_ip}（{country or '未知'}）已确认，两次采样一致")
+        self._stage(
+            f"代理出口 IP 已确认：{initial_ip}（地区：{country or '未知'}，两次采样一致，本次运行全程锁定该 IP）"
+        )
 
         # 10 时钟估算（仅经本实例同一代理的 Date 头）
         clock_factory = deps.clock_factory or _resolve("Clock")
@@ -2572,7 +2578,11 @@ class InstanceRunner:
             if pk == "manual":
                 reason = str(getattr(poll, "reason", "") or "") or self._manual.reason or "challenge"
                 detail = str(getattr(poll, "detail", "") or "")
-                if self._manual.active and self._manual.reason != reason:
+                challenge_group = {"first_screen_challenge", "cf_challenge", "challenge", "site_challenge"}
+                same_challenge = (self._manual.active
+                                  and self._manual.reason in challenge_group
+                                  and reason in challenge_group)
+                if self._manual.active and self._manual.reason != reason and not same_challenge:
                     try:
                         self._manual.leave()
                     except Exception:
@@ -2584,7 +2594,9 @@ class InstanceRunner:
                         self._manual.refresh_message(release=ctx.get("release"))
                     except Exception:
                         pass
-                self._sleep(self.deps.pause_sleep)
+                has_real_browser = getattr(self._page, "raw", None) is not None
+                sleep_sec = max(2.0, float(self.deps.pause_sleep)) if (has_real_browser and reason in challenge_group) else self.deps.pause_sleep
+                self._sleep(sleep_sec)
                 continue
             if pk in {"waiting", "access"}:
                 if not self._manual.active:
@@ -3123,7 +3135,7 @@ class InstanceRunner:
 
     # ---- 清理（所有退出路径）----
     def _cleanup(self, result: _Result) -> None:
-        self._emit("INFO", f"cleanup start exit_code={result.exit_code} reason={result.exit_reason}")
+        self._emit("INFO", f"正在清理运行资源（退出码={result.exit_code}，原因={result.exit_reason}）")
         try:
             if self._input is not None:
                 self._input.stop()
@@ -3153,7 +3165,7 @@ class InstanceRunner:
                         self._status.update(chrome_running=False)
                     except Exception:
                         pass
-                self._emit("INFO", f"chrome_closed pid={getattr(self._chrome, 'pid', None)}")
+                self._emit("INFO", f"Chrome 浏览器已关闭（PID {getattr(self._chrome, 'pid', None)}）")
             else:
                 if self._status is not None:
                     try:
@@ -3253,7 +3265,7 @@ class InstanceRunner:
                     stop_evt.set()
             except Exception:
                 pass
-        self._emit("INFO", f"worker_exit exit_code={result.exit_code} reason={result.exit_reason}")
+        self._emit("INFO", f"守候进程已退出（退出码={result.exit_code}，原因={result.exit_reason}）")
 
 
 def _make_out(out, err):

@@ -110,6 +110,21 @@ def _upsert_env_lines(lines: list[str], updates: dict[str, str]) -> list[str]:
     return result
 
 
+def _format_console_log_line(line: str) -> str:
+    """将单行 worker 日志精简为控制台易读格式（保留 HH:MM:SS，去掉重复的实例 ID 与内部 stage 前缀）。"""
+    if line.startswith("=== ["):
+        return line
+    m = re.match(r"^\d{4}-\d{2}-\d{2}T(\d{2}:\d{2}:\d{2})[^\s]*\s+\[[^\]]+\]\s+([A-Z]+)\s+(.*)$", line)
+    if not m:
+        return line
+    hms, level, body = m.groups()
+    if body.startswith("stage "):
+        body = body[6:]
+    if level == "INFO":
+        return f"{hms}  {body}"
+    return f"{hms} [{level}] {body}"
+
+
 def _read_log_tail(path: Path, max_lines: int = 200) -> list[str]:
     try:
         if not path.exists():
@@ -122,7 +137,17 @@ def _read_log_tail(path: Path, max_lines: int = 200) -> list[str]:
         if lines[index].startswith("=== ["):
             lines = lines[index:]
             break
-    return lines[-max_lines:]
+    filtered: list[str] = []
+    for line in lines:
+        if "重复提醒：" in line:
+            continue
+        if " STRONG 人工验证：" in line:
+            continue
+        formatted = _format_console_log_line(line)
+        if filtered and filtered[-1] == formatted:
+            continue
+        filtered.append(formatted)
+    return filtered[-max_lines:]
 
 
 def _latest_run_status(workdir: Path) -> dict[str, Any] | None:
@@ -1245,18 +1270,19 @@ function renderControlSection(order) {
     line.appendChild(div('live-value', value));
     live.appendChild(line);
   };
+  const showManual = Boolean(order.worker_running && (order.manual_reason || order.status === 'MANUAL_WAIT' || order.status === 'PAUSED' || order.status === 'WAITING_START'));
   addLive('实时状态', order.detail || '');
   addLive('浏览器', order.chrome_running ? `运行中（PID ${order.chrome_pid}）` : '未运行');
   addLive('代理出口', order.egress_ip ? `${order.egress_ip}（${order.egress_country || '未知'}）${order.egress_state === 'verified' ? ' · 已验证' : ''}` : '未申请');
   addLive('本地 Relay', order.relay_alive ? '运行中' : '未运行');
-  if (order.manual_reason) addLive('人工验证', manualReasonText(order.manual_reason));
+  if (showManual && order.manual_reason) addLive('人工验证', manualReasonText(order.manual_reason));
   if (order.clock_uncertainty_ms !== null && order.clock_uncertainty_ms !== undefined) {
     addLive('时钟锚定', `偏移 ${order.clock_offset_ms} ms · 不确定度 ±${order.clock_uncertainty_ms} ms`);
   }
   if (order.night_rest_active) addLive('夜间静音', '生效中（23:00-07:00）');
   box.appendChild(live);
 
-  if (order.manual_reason || order.status === 'MANUAL_WAIT' || order.status === 'PAUSED' || order.status === 'WAITING_START') {
+  if (showManual) {
     let alertText = '';
     if (order.manual_reason) {
       alertText = `⚠️ 等待人工操作：${manualReasonText(order.manual_reason)}（请在打开的 Chrome 浏览器窗口完成，完成后程序会自动继续）`;
