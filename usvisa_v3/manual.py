@@ -120,6 +120,11 @@ class ManualController:
                                         defer=True)
             except Exception:
                 pass
+        if self._log is not None:
+            try:
+                self._log("WARNING", f"【等待人工操作】{self.detail}（请在打开的浏览器窗口中完成操作，程序会自动检测并恢复；{countdown}）")
+            except Exception:
+                pass
         self._emit("manual_entered", {"reason": reason, "detail": self.detail})
         if self.evidence is not None:
             try:

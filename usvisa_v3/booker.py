@@ -345,6 +345,7 @@ class Booker:
         self._emit("intent_created", {"intent_id": intent["id"], "action": action,
                                       "post": hit.post, "date": hit.date,
                                       "time_slot": hit.time_slot})
+        self._log_msg("INFO", f"预约操作：正在点击提交预约（{hit.post} {hit.date} {hit.time_slot or ''}）".strip())
         # 点击提交恰一次（改签经适配器提交入口）
         submit_mono = self._mono()
         remaining = finish_deadline - submit_mono
@@ -371,6 +372,7 @@ class Booker:
                 return self._verify_flow(intent, rule, hit, submit_mono, action=action)
             result = handle.result if isinstance(handle.result, dict) else None
         if result is not None and result.get("kind") == "clicked":
+            self._log_msg("INFO", "预约操作结果：已点击提交按钮，正在等待并核对预约确认页…")
             return self._verify_flow(intent, rule, hit, submit_mono, action=action)
         if result is not None and result.get("kind") in PRE_CLICK_SAFE_KINDS:
             try:
@@ -442,6 +444,7 @@ class Booker:
             remaining = finish_deadline - self._mono()
             if remaining <= 0:
                 return False, "finish_budget", sample
+            self._log_msg("INFO", f"预约操作：正在日历中选择日期 {hit.date}")
             try:
                 h = self.page.begin_action("choose_day", rule, {"date": hit.date},
                                            timeout=min(5.0, max(0.2, remaining)))
@@ -462,6 +465,7 @@ class Booker:
             remaining = finish_deadline - self._mono()
             if remaining <= 0:
                 return False, "finish_budget", sample
+            self._log_msg("INFO", f"预约操作：正在选择时段 {hit.time_slot}")
             try:
                 h = self.page.begin_action("choose_time", rule,
                                            {"date": hit.date, "time_slot": hit.time_slot},
@@ -980,6 +984,7 @@ class Booker:
         })
         msg = (f"预约成功：{post_name} {date} {time_slot}，确认号 {reference}，"
                f"请保存确认单（证据目录 runs/{evidence_name or ''}/）")
+        self._log_msg("INFO", f"【抢号成功】{msg}")
         self._alert("success", "critical", msg)
         self._status_state("DONE", step="done", detail=msg, intent_pending=False,
                            highlight=rule.highlight, last_error=None,
@@ -1035,6 +1040,7 @@ class Booker:
         })
         msg = (f"预约成功：{post_name} {date} {time_slot}，确认号 {reference}，"
                f"请保存确认单（证据目录 runs/{evidence_name or ''}/）")
+        self._log_msg("INFO", f"【抢号成功】{msg}")
         self._alert("success", "critical", msg)
         self._status_state("DONE", step="done", detail=msg, intent_pending=False,
                            highlight=fake_rule.highlight, last_error=None,

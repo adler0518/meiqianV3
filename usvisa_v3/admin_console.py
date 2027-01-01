@@ -110,7 +110,7 @@ def _upsert_env_lines(lines: list[str], updates: dict[str, str]) -> list[str]:
     return result
 
 
-def _read_log_tail(path: Path, max_lines: int = 40) -> list[str]:
+def _read_log_tail(path: Path, max_lines: int = 200) -> list[str]:
     try:
         if not path.exists():
             return []
@@ -855,7 +855,13 @@ code { background: #eef2f7; padding: 2px 5px; border-radius: 5px; }
 .control-note { margin-top: 10px; padding: 9px 11px; border-radius: 8px; background: #f1f5f9; border: 1px solid #e2e8f0; font-size: 12px; line-height: 1.6; color: #486581; }
 .control-note strong { color: #18202a; }
 .control-note .active-mode { color: #1d765c; font-weight: 700; }
-.log-box { margin-top: 10px; padding: 8px 10px; border-radius: 8px; background: #0f172a; color: #e2e8f0; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; line-height: 1.5; max-height: 160px; overflow: auto; white-space: pre-wrap; word-break: break-all; }
+.log-box { margin-top: 10px; padding: 10px 12px; border-radius: 8px; background: #0f172a; color: #e2e8f0; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; line-height: 1.55; max-height: 300px; overflow: auto; }
+.log-line { padding: 2px 4px; border-radius: 4px; white-space: pre-wrap; word-break: break-all; }
+.log-sep { color: #38bdf8; font-weight: 700; margin-top: 4px; }
+.log-manual { background: rgba(245, 158, 11, 0.22); color: #fde68a; font-weight: 700; border-left: 3px solid #f59e0b; padding-left: 7px; margin: 2px 0; }
+.log-error { color: #fca5a5; }
+.log-ok { color: #6ee7b7; font-weight: 600; }
+.manual-alert { margin-top: 10px; padding: 10px 12px; border-radius: 8px; background: #fffbeb; border: 1.5px solid #f59e0b; color: #92400e; font-size: 13px; font-weight: 700; line-height: 1.55; }
 .live-status { margin-top: 10px; padding: 9px 11px; border-radius: 8px; background: #f0f9ff; border: 1px solid #bae6fd; font-size: 12px; line-height: 1.7; color: #0c4a6e; }
 .live-row { display: flex; gap: 8px; }
 .live-label { flex: 0 0 76px; color: #486581; font-weight: 700; }
@@ -1250,9 +1256,38 @@ function renderControlSection(order) {
   if (order.night_rest_active) addLive('夜间静音', '生效中（23:00-07:00）');
   box.appendChild(live);
 
+  if (order.manual_reason || order.status === 'MANUAL_WAIT' || order.status === 'PAUSED' || order.status === 'WAITING_START') {
+    let alertText = '';
+    if (order.manual_reason) {
+      alertText = `⚠️ 等待人工操作：${manualReasonText(order.manual_reason)}（请在打开的 Chrome 浏览器窗口完成，完成后程序会自动继续）`;
+    } else if (order.status === 'PAUSED') {
+      alertText = `⚠️ 程序已暂停，等待人工确认：${order.detail || '请查看下方运行日志'}`;
+    } else if (order.status === 'WAITING_START') {
+      alertText = '⚠️ 等待人工操作：账号已登录就绪，等待手动发送 start 指令开始守候';
+    } else {
+      alertText = `⚠️ 等待人工操作：${order.detail || '请在浏览器窗口完成验证'}`;
+    }
+    const alertBox = div('manual-alert', alertText);
+    alertBox.id = 'manual-alert-banner';
+    box.appendChild(alertBox);
+  }
+
   if (order.worker_running || (order.worker_log_tail && order.worker_log_tail.length)) {
-    const logBox = div('log-box', (order.worker_log_tail || []).join('\n') || '脚本已启动，等待日志输出...');
+    const logBox = div('log-box');
     logBox.id = 'worker-log';
+    const lines = order.worker_log_tail || [];
+    if (!lines.length) {
+      logBox.appendChild(div('log-line', '脚本已启动，正在等待实时步骤日志...'));
+    } else {
+      for (const line of lines) {
+        let cls = 'log-line';
+        if (line.startsWith('=== [')) cls += ' log-sep';
+        else if (line.includes('【等待人工操作】') || line.includes('人工验证') || line.includes('MANUAL')) cls += ' log-manual';
+        else if (line.includes('【抢号成功】') || line.includes('【人工操作已完成】') || line.includes('登录成功') || line.includes('自检全部通过')) cls += ' log-ok';
+        else if (line.includes(' ERROR ') || line.includes(' CRITICAL ') || line.includes(' STRONG ') || line.includes('失败') || line.includes('中止')) cls += ' log-error';
+        logBox.appendChild(div(cls, line));
+      }
+    }
     box.appendChild(logBox);
   }
   return box;
@@ -1260,7 +1295,14 @@ function renderControlSection(order) {
 function updateModalControls(order) {
   const existing = document.getElementById('modal-control-section');
   if (!existing || !order) return;
+  const oldLog = document.getElementById('worker-log');
+  const shouldPinBottom = !oldLog || (oldLog.scrollHeight - oldLog.scrollTop - oldLog.clientHeight < 36);
+  const oldScrollTop = oldLog ? oldLog.scrollTop : 0;
   existing.replaceWith(renderControlSection(order));
+  const newLog = document.getElementById('worker-log');
+  if (newLog) {
+    newLog.scrollTop = shouldPinBottom ? newLog.scrollHeight : oldScrollTop;
+  }
 }
 function renderModal() {
   const modal = document.getElementById('modal');

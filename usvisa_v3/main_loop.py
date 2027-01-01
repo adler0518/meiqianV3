@@ -373,6 +373,7 @@ class InstanceRunner:
         self._paused_message = ""
         self._old_handlers: dict = {}
         self._done_emitted = False
+        self._last_step_key: str | None = None
 
     # ---- 基础时间/IO ----
     def _mono(self) -> float:
@@ -446,6 +447,13 @@ class InstanceRunner:
             except Exception:
                 pass
         self._emit("INFO", f"stage {detail}")
+
+    def _step_once(self, key: str, message: str, level: str = "INFO") -> None:
+        """去重步骤日志：相同等待态不重复刷屏，状态变化或新动作立即输出。"""
+        if key == self._last_step_key:
+            return
+        self._last_step_key = key
+        self._emit(level, message)
 
     def _event(self, kind: str, data: dict | None = None, *, mono: float | None = None) -> None:
         if self._evidence is not None:
@@ -662,14 +670,15 @@ class InstanceRunner:
         return "RUNNING"
 
     def _stop_result(self, req: _StopReq) -> _Result:
-        self._emit("INFO", f"stop reason={req.reason} exit_code={req.exit_code}")
+        extra = f"（{req.last_error}）" if req.last_error else ""
+        self._emit("INFO", f"流程结束：原因={req.reason}，退出码={req.exit_code}{extra}")
         self._event("stop", {"reason": req.reason, "exit_code": req.exit_code})
         return _Result(int(req.exit_code), req.reason, req.failed_stage,
                        req.state or "STOPPED", req.last_error)
 
     def _abort_result(self, ab: _Abort) -> _Result:
         message = ab.message or ab.last_error or ab.detail or ab.reason
-        self._emit("ERROR", f"abort reason={ab.reason} failed_stage={ab.failed_stage}")
+        self._emit("ERROR", f"流程中止：阶段={ab.failed_stage}，原因={ab.reason}，说明={message}")
         if ab.alert and self._alerts is not None:
             try:
                 self._alerts.fatal_event(ab.event_id or ab.reason, "strong", message)
@@ -789,7 +798,7 @@ class InstanceRunner:
                 "scheduled_release_at": self._scheduled_release_iso,
                 "target_post": self._target_post,
             })
-            self._emit("INFO", "scheduled_wait_start")
+            self._emit("INFO", f"计划等待：目标领馆={self._target_post}，目标放号={self._scheduled_release_iso}，计划自动启动={self._scheduled_start_iso}")
         self._start_io()
         if need_wait:
             return self._run_stages("SCHEDULED_WAIT", {})
@@ -911,6 +920,7 @@ class InstanceRunner:
         end_data["late_by_seconds"] = round(late, 3)
         end_data["actual_at"] = _iso_dt(now_local)
         self._event("scheduled_wait_end", end_data)
+        self._emit("INFO", f"计划等待结束：已到达计划启动时间（{self._scheduled_start_iso}），进入启动自检")
         self._scheduled_end_emitted = True
         if self._status is not None:
             self._status.set_state("SELF_CHECK", step="self_check", detail="启动自检")
@@ -1382,6 +1392,7 @@ class InstanceRunner:
         self._last_caffeinate_check_mono = self._last_mono
         self._update_route_status()
         self._refresh_status()
+        self._stage("启动自检全部通过，准备打开预约站首屏")
         return ("FIRST_SCREEN", {})
 
     # ---- §8.4 首屏 ----
@@ -1396,6 +1407,7 @@ class InstanceRunner:
             self._status.set_state("FIRST_SCREEN", step="first_screen",
                                    detail="加载预约站页面中（首屏检查）…",
                                    manual_since=None, manual_reason=None)
+        self._stage("首屏检查：正在通过代理打开预约站登录页…")
         rule = self._scheduler.rule_for(self.cfg.posts[0])
         nav = None
         try:
@@ -1424,6 +1436,7 @@ class InstanceRunner:
         page_kind = getattr(nav, "page_kind", None)
         new_doc = bool(getattr(nav, "new_document", False))
         self._event("first_screen", {"kind": kind, "page_kind": page_kind, "new_document": new_doc})
+        self._stage(f"首屏检查完成：导航结果={kind}，页面类型={page_kind or '未知'}")
         if kind == "ready" and new_doc and page_kind in {"sign_in", "signed_in"}:
             return ("LOGIN", {})
         if kind == "ready_other" and new_doc:
@@ -1480,6 +1493,7 @@ class InstanceRunner:
         if self._status is not None:
             self._status.set_state("LOGIN", step="login", detail="登录中",
                                    manual_since=None, manual_reason=None)
+        self._stage("登录阶段：正在检查登录页状态…")
         while True:
             self._check_stop()
             now = self._mono()
@@ -1508,9 +1522,13 @@ class InstanceRunner:
             if kind in {"wait", "continue", ""}:
                 if self._status is not None:
                     self._status.update(step="login", detail=detail or "登录中")
+                if detail:
+                    self._step_once(f"login_wait:{detail}", f"登录进展：{detail}")
                 self._sleep(self.deps.poll_sleep)
                 continue
             if kind == "authenticated":
+                self._last_step_key = None
+                self._stage("登录成功：已进入预约系统，准备进行状态恢复核对")
                 return ("RECOVERY", {})
             if kind == "manual":
                 self._manual.enter(reason or "challenge", detail, release=self._active_release_obj())
@@ -1561,6 +1579,7 @@ class InstanceRunner:
         if self._status is not None:
             self._status.set_state("RECOVERY", step="recovery", detail="恢复核对",
                                    manual_since=None, manual_reason=None)
+        self._stage("恢复核对：正在检查当前账号是否已有预约或未完成提交…")
         self._check_stop()
         now = self._mono()
         greq = self._guards_tick(now)
@@ -1594,6 +1613,7 @@ class InstanceRunner:
                 return nxt
         self._mark_watching()
         self._update_route_status()
+        self._stage("恢复核对完成：当前无冲突预约，准备进入守候阶段")
         if self.cfg.manual_start:
             return ("WAITING_START", {})
         return ("WATCH", {})
@@ -1744,6 +1764,7 @@ class InstanceRunner:
             self._status.set_state("WAITING_START", step="wait_start",
                                    detail="等待手动 `start`",
                                    manual_since=None, manual_reason=None)
+        self._emit("WARNING", "【等待人工操作】账号已登录就绪，等待手动发送 start 指令后开始守候")
         while True:
             self._check_stop()
             now = self._mono()
@@ -1828,6 +1849,7 @@ class InstanceRunner:
         if self._status is not None:
             self._status.set_state("WATCH", step="watch", detail="守候中",
                                    manual_since=None, manual_reason=None)
+        self._stage(f"进入守候阶段：目标领馆={'、'.join(self.cfg.posts)}，正在检查日历页状态")
         rule = self._scheduler.rule_for(self.cfg.posts[0])
         if not self._watch_started:
             sample = None
@@ -1909,8 +1931,10 @@ class InstanceRunner:
                     if nxt is not None:
                         return nxt
                     continue
+                wait_text = self._wait_detail(action, now_lb)
                 if self._status is not None:
-                    self._status.update(step="watch", detail=self._wait_detail(action, now_lb))
+                    self._status.update(step="watch", detail=wait_text)
+                self._step_once(f"watch_wait:{reason}", f"守候等待：{wait_text}")
                 self._sleep(self.deps.watch_sleep)
                 continue
             if name == "pause":
@@ -1935,6 +1959,18 @@ class InstanceRunner:
             rel = getattr(action, "release", None)
             res = None
             nxt = None
+            action_cn = {
+                "select_post": "切换领馆",
+                "ready_check": "放号前就绪检查",
+                "warmup_refresh": "放号前预热刷新",
+                "release_refresh": "放号窗口刷新",
+                "release_retry": "放号窗口补刷",
+                "late_recovered": "恢复后放号刷新",
+                "regular_refresh": "常规巡检刷新",
+                "fast_read": "放号快速读页",
+            }.get(name, name)
+            self._last_step_key = None
+            self._emit("INFO", f"执行动作：{action_cn}（领馆：{post or self.cfg.posts[0]}）")
             if name == "select_post":
                 if rel is None:
                     rel = self._release_obj(post, release_at)
@@ -2024,6 +2060,12 @@ class InstanceRunner:
                     or (release.post if release is not None else ""))
         self._mirror_window_status(rel_post, rel_iso)
         st = str(getattr(res, "status", "") or "")
+        res_detail = (str(getattr(res, "detail", "") or "")
+                      or str(getattr(res, "reason", "") or "")
+                      or str(getattr(res, "result", "") or ""))
+        if action_name:
+            self._emit("INFO", f"动作结果：{action_name}（{rel_post or self.cfg.posts[0]}）-> 状态={st}"
+                       + (f"，详情={res_detail}" if res_detail else ""))
         if st == "fast_read":
             rel = release or self._release_obj(rel_post, rel_iso)
             if rel is None:
@@ -2188,6 +2230,7 @@ class InstanceRunner:
                                    detail=str(ctx.get("detail") or "") or "放号窗口找时间",
                                    target_post=post, release_at=iso,
                                    highlight=None, manual_since=None, manual_reason=None)
+        self._stage(f"放号找号：进入 [{post}] 放号窗口快速读页（放号时刻 {iso}）")
         rule = scheduler.rule_for(post)
         sample = ctx.get("sample") if isinstance(ctx.get("sample"), dict) else None
         while True:
@@ -2374,6 +2417,7 @@ class InstanceRunner:
 
             decision = filter_mod.screening_step(sample, rule, scheduler.screening, now_lb)
             if isinstance(decision, filter_mod.ReadyHit):
+                self._stage(f"命中可约时段：{decision.hit.post} {decision.hit.date} {decision.hit.time_slot or ''}，正在尝试提交预约…")
                 try:
                     bres = _call_compat(self._booker.handle_hit, decision.hit, now_lb=now_lb)
                 except egress_mod.BreakerError as exc:
@@ -2384,9 +2428,10 @@ class InstanceRunner:
                                     post=post, release_at=iso, release=r)
                 baction = str(getattr(bres, "action", "") or "") if bres is not None else ""
                 if baction == "success":
+                    self._stage("【抢号成功】预约已提交并核对确认页通过！")
                     return ("DONE", {})
                 if baction == "watch":
-                    self._emit("INFO", "hit_abandoned")
+                    self._emit("INFO", f"命中时段未能完成预约（{str(getattr(bres, 'detail', '') or '') or '已失效'}），继续寻找下一可用时段")
                     if self._status is not None:
                         try:
                             self._status.update(detail=str(getattr(bres, "detail", "") or "") or "继续找号",
@@ -2437,6 +2482,7 @@ class InstanceRunner:
             if isinstance(decision, filter_mod.Action):
                 action_name = decision.name
                 pick = decision.pick if isinstance(decision.pick, dict) else None
+                self._emit("INFO", f"页面交互：{action_name}" + (f"（参数={pick}）" if pick else ""))
                 try:
                     handle = _call_compat(self._page.begin_action, action_name, rule,
                                           pick=pick, timeout=5.0)
@@ -2584,7 +2630,7 @@ class InstanceRunner:
                 self._resume_source = "in_process_manual"
                 self._pause_started_wall = pause_started
                 self._resume_at_wall = resume_at
-                self._emit("INFO", f"manual_resumed 人工验证已通过/页面已恢复（{old_reason} -> {pk}），继续流程")
+                self._emit("INFO", f"【人工操作已完成】验证已通过/页面已恢复（{old_reason} -> {pk}），继续自动执行")
                 self._event("resume", {"source": "in_process_manual", "reason": old_reason})
                 stage = str(ctx.get("stage") or "")
                 if pk == "recovered_login":
@@ -2627,7 +2673,10 @@ class InstanceRunner:
         self._event("pause", {"reason": req.reason, "detail": req.detail,
                               "level": req.level, "policy": req.policy,
                               "post": req.post, "release_at": req.release_at})
-        self._emit("WARNING", f"pause reason={req.reason} policy={req.policy}")
+        if req.policy == "ENTER_RECHECK":
+            self._emit("WARNING", f"【等待人工操作】程序已暂停（{self._paused_message}）。请在浏览器处理后发送 recheck 重新核对，或点击停止。")
+        else:
+            self._emit("WARNING", f"【等待人工操作】程序已暂停（{self._paused_message}）。请检查浏览器或配置后点击停止并重新启动。")
         if self._alerts is not None and req.reason:
             try:
                 self._alerts.raise_event(f"pause:{req.reason}", req.level or "strong",
