@@ -512,6 +512,18 @@ class GatesClassifyTests(unittest.TestCase):
         r = gates.classify_page(SIGNIN_URL, "x", "Your session has expired", False, False, 200)
         self.assertEqual(r.state, "loading")
 
+    def test_page_snapshot_detects_dropdown_and_collapsed_signout(self):
+        self.assertIn("a.dropdown-toggle[title]", gates.PAGE_SNAPSHOT)
+        self.assertIn("signout|logout", gates.PAGE_SNAPSHOT)
+        self.assertIn(r"\/applicant_details\/application_details", gates.PAGE_SNAPSHOT)
+
+    def test_pause_guidance_distinguishes_page_not_ready_from_network_error(self):
+        from usvisa_v3.manual import describe_pause_action
+        msg = describe_pause_action("page_timeout", "page_not_ready")
+        self.assertIn("page_not_ready", msg)
+        self.assertIn("不一定是代理断连", msg)
+        self.assertNotIn("网络连接异常", msg)
+
     def test_signin_signed_in_and_portal_kinds(self):
         r = gates.classify_page(SIGNIN_URL, "Sign In", "Apply for a U.S. Visa", True, False, 200,
                                 form_ready=True)

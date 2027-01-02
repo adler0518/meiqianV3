@@ -1449,7 +1449,7 @@ class InstanceRunner:
             self._status.set_state("FIRST_SCREEN", step="first_screen",
                                    detail="加载预约站页面中（首屏检查）…",
                                    manual_since=None, manual_reason=None)
-        self._stage("首屏检查：正在通过代理打开预约站登录页…")
+        self._stage("[程序] 首屏检查：正在通过代理打开预约站登录页…")
         rule = self._scheduler.rule_for(self.cfg.posts[0])
         nav = None
         try:
@@ -2804,7 +2804,7 @@ class InstanceRunner:
                 new_ctx = page_context_hint(self._page)
                 if new_ctx and new_ctx != getattr(self, "_paused_last_ctx", ""):
                     self._paused_last_ctx = new_ctx
-                    self._emit("INFO", f"暂停期间检测到页面变化（{new_ctx}）")
+                    self._emit("INFO", f"[外部/人工] 暂停期间检测到页面变化（{new_ctx}）")
             self._refresh_status()
 
             if do_recheck:

@@ -136,7 +136,7 @@ class LoginMachine:
             self.wait_started_mono = now
             self._wait_last_progress_log = now
             title_part = f" | {title[:40]}" if title else ""
-            self._log_info(f"登录进展：页面已跳转至 {_short_url(url)}{title_part}，等待页面就绪")
+            self._log_info(f"[页面] 登录进展：页面已跳转至 {_short_url(url)}{title_part}，等待页面就绪")
             return
         if url and not self._wait_last_url:
             self._wait_last_url = url
@@ -297,14 +297,14 @@ class LoginMachine:
             self.phase = "terms_check"
             self.terms = TermsState(phase="check", entered_mono=now)
             self._emit("terms_entered", {"at": now})
-            self._log_info("登录操作：检测到条款页，开始自动逐项勾选并提交")
+            self._log_info("[程序] 登录操作：检测到条款页，开始自动逐项勾选并提交")
             return LoginOutcome("wait", detail="条款页：逐项勾选")
         if kind in {"loading", "unknown"}:
             return LoginOutcome("wait", detail="等待登录页加载")
         return LoginOutcome("wait", detail="等待登录页状态")
 
     def _goto_signin(self, now: float) -> LoginOutcome:
-        self._log_info("登录操作：从落地页跳转到登录页")
+        self._log_info("[程序] 登录操作：从落地页跳转到登录页")
         try:
             nav = self.page.get(SIGNIN_URL, expect="signin", deadline=20.0)
         except PageNetworkError as exc:
@@ -320,7 +320,7 @@ class LoginMachine:
         return LoginOutcome("wait", detail="等待登录页")
 
     def _fill_credentials(self, now: float) -> LoginOutcome:
-        self._log_info("登录操作：正在自动填入账号与密码并点击登录")
+        self._log_info("[程序] 登录操作：正在自动填入账号与密码并点击登录")
         result = self.page.login_action("fill_credentials", {
             "username": self.cfg.username, "password": self.cfg.password,
         })
@@ -363,7 +363,7 @@ class LoginMachine:
                 self._log_info(f"KBA 未匹配：{q_text[:40]}")
                 return self._pause("kba_unmatched", "安全问题未能唯一匹配答案")
             answers.append({"n": n, "answer": answer})
-        self._log_info(f"登录操作：检测到安全问题（{len(answers)} 题），正在自动填入答案并提交")
+        self._log_info(f"[程序] 登录操作：检测到安全问题（{len(answers)} 题），正在自动填入答案并提交")
         result = self.page.login_action("submit_kba", {"answers": answers})
         if not isinstance(result, dict):
             self._log_info("登录操作结果：安全答案提交失败")
@@ -425,7 +425,7 @@ class LoginMachine:
             clicked = self.page.real_click(selector)
             self.terms.click_attempts[selector] = attempts + 1
             self._emit("terms_click", {"selector": selector, "attempt": attempts + 1, "ok": bool(clicked)})
-            self._log_info(f"登录操作：勾选条款复选框（第 {attempts + 1} 次，结果={'成功' if clicked else '失败'}）")
+            self._log_info(f"[程序] 登录操作：勾选条款复选框（第 {attempts + 1} 次，结果={'成功' if clicked else '失败'}）")
             return LoginDecision(LoginOutcome("wait", detail="勾选条款后回读"), sample)
         if self.terms.phase == "wait_submit":
             if kind != "terms":
@@ -440,7 +440,7 @@ class LoginMachine:
             self.terms.submit_started_mono = now
             clicked = self.page.real_click("#submit-agreement")
             self._emit("terms_submit_click", {"ok": bool(clicked)})
-            self._log_info(f"登录操作：点击条款同意提交按钮（结果={'成功' if clicked else '失败'}）")
+            self._log_info(f"[程序] 登录操作：点击条款同意提交按钮（结果={'成功' if clicked else '失败'}）")
             if not clicked:
                 return LoginDecision(self._pause("terms_failed", "条款提交按钮点击失败"), sample)
             self.terms.phase = "wait_leave"

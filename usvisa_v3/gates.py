@@ -47,10 +47,15 @@ const formReady = document.readyState !== 'loading' && usable(user) && usable(pa
     usable(submit) && !visible(document.getElementById('newPassword')) &&
     ![...document.querySelectorAll('[aria-busy=true]')].some(visible) &&
     user.form === password.form && (!submit.form || submit.form === user.form);
+const hasSignout = [...document.querySelectorAll('a[href]')].some(
+    a => a.origin === location.origin && (
+        /\/(?:signout|logout)(?:[/?#]|$)/i.test(a.pathname || '') ||
+        (visible(a) && /\/applicant_details\/application_details/i.test(a.pathname || ''))
+    )) || [...document.querySelectorAll('a.dropdown-toggle[title]')].some(
+    a => visible(a) && Boolean((a.innerText || '').trim()));
 return [url, document.title, (document.body?.innerText || '').slice(0, 15000),
         [...document.querySelectorAll('input[type=password]')].some(visible),
-        [...document.querySelectorAll('a[href]')].some(
-            a => visible(a) && a.origin === location.origin && /\/signout(?:[/?#]|$)/i.test(a.href)),
+        hasSignout,
         performance.getEntriesByType('navigation')[0]?.responseStatus || 0,
         Boolean(document.querySelector('#challenge-running, #cf-challenge-running, #challenge-stage')),
         document.querySelector('main h1, h1')?.innerText || '',

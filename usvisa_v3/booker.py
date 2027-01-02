@@ -345,7 +345,7 @@ class Booker:
         self._emit("intent_created", {"intent_id": intent["id"], "action": action,
                                       "post": hit.post, "date": hit.date,
                                       "time_slot": hit.time_slot})
-        self._log_msg("INFO", f"预约操作：正在点击提交预约（{hit.post} {hit.date} {hit.time_slot or ''}）".strip())
+        self._log_msg("INFO", f"[程序] 预约操作：正在点击提交预约（{hit.post} {hit.date} {hit.time_slot or ''}）".strip())
         # 点击提交恰一次（改签经适配器提交入口）
         submit_mono = self._mono()
         remaining = finish_deadline - submit_mono
@@ -372,7 +372,7 @@ class Booker:
                 return self._verify_flow(intent, rule, hit, submit_mono, action=action)
             result = handle.result if isinstance(handle.result, dict) else None
         if result is not None and result.get("kind") == "clicked":
-            self._log_msg("INFO", "预约操作结果：已点击提交按钮，正在等待并核对预约确认页…")
+            self._log_msg("INFO", "[程序] 预约操作结果：已点击提交按钮，正在等待并核对预约确认页…")
             return self._verify_flow(intent, rule, hit, submit_mono, action=action)
         if result is not None and result.get("kind") in PRE_CLICK_SAFE_KINDS:
             try:
@@ -444,7 +444,7 @@ class Booker:
             remaining = finish_deadline - self._mono()
             if remaining <= 0:
                 return False, "finish_budget", sample
-            self._log_msg("INFO", f"预约操作：正在日历中选择日期 {hit.date}")
+            self._log_msg("INFO", f"[程序] 预约操作：正在日历中选择日期 {hit.date}")
             try:
                 h = self.page.begin_action("choose_day", rule, {"date": hit.date},
                                            timeout=min(5.0, max(0.2, remaining)))
@@ -465,7 +465,7 @@ class Booker:
             remaining = finish_deadline - self._mono()
             if remaining <= 0:
                 return False, "finish_budget", sample
-            self._log_msg("INFO", f"预约操作：正在选择时段 {hit.time_slot}")
+            self._log_msg("INFO", f"[程序] 预约操作：正在选择时段 {hit.time_slot}")
             try:
                 h = self.page.begin_action("choose_time", rule,
                                            {"date": hit.date, "time_slot": hit.time_slot},
@@ -606,6 +606,8 @@ class Booker:
             return self._pause(kind, detail=detail, sample=sample, post=post, intent=intent)
         if kind in {"site_blocked", "site_rate_limited", "site_network_error", "site_unavailable"}:
             return self._pause(kind, detail=detail, sample=sample, post=post, intent=intent)
+        if kind == "timeout" and detail == "page_not_ready":
+            return self._pause("page_timeout", detail=detail, sample=sample, post=post, intent=intent)
         return self._pause("network_error", detail=detail, sample=sample, post=post, intent=intent)
 
     def _verify_flow(self, intent: dict, rule, hit: Hit, submit_mono: float, *,
@@ -1140,6 +1142,7 @@ class Booker:
                 return RecoveryOutcome(action="window_handoff", reason="active_window",
                                        detail=detail, appointment_status=status)
             try:
+                self._log_msg("INFO", f"[程序] 恢复核对：当前页无法直接判定（{detail or 'unknown'}），正在自动导航至日历页")
                 nav = self.page.get(CALENDAR_URL, "calendar", rule=rule, deadline=20.0)
             except BreakerError as exc:
                 br = self._breaker_result(exc, post=post)
@@ -1202,6 +1205,7 @@ class Booker:
             selector = status.get("link_selector")
             pick = {"selector": selector, "src": "appointment_status"} if selector else {"src": "appointment_status"}
             try:
+                self._log_msg("INFO", "[程序] 恢复核对：检测到预约确认入口，正在自动打开确认页")
                 handle = self.page.begin_action("open_confirmation", rule, pick)
             except BreakerError as exc:
                 br = self._breaker_result(exc, post=post)

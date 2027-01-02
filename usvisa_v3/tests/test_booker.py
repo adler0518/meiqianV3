@@ -1485,6 +1485,9 @@ class PreClickDispatchUnitTests(BookerTestBase):
                              ("timeout", "network_error"), ("network_error", "network_error")):
             res = b._pause_from_page_error(PageNetworkError(kind, "detail"))
             self.assertEqual((res.action, res.reason), ("pause", expect), kind)
+        res_not_ready = b._pause_from_page_error(PageNetworkError("timeout", "page_not_ready"))
+        self.assertEqual((res_not_ready.action, res_not_ready.reason, res_not_ready.detail),
+                         ("pause", "page_timeout", "page_not_ready"))
 
 
 class RecoverDecideTests(BookerTestBase):
