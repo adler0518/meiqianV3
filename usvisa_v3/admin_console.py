@@ -1486,9 +1486,7 @@ function renderControlSection(order) {
     } else if (order.status === 'PAUSED') {
       const fullDetail = String(order.detail || '').trim();
       const shortSummary = fullDetail ? fullDetail.split('；')[0] : '请查看下方运行日志';
-      const needsRecheck = fullDetail.includes('recheck');
-      const actionHint = needsRecheck ? '请在浏览器处理后发送 recheck，或点击停止' : '请查看下方日志，处理后点击停止并重启';
-      alertText = `⚠️ 程序已暂停：${shortSummary}（${actionHint}）`;
+      alertText = `⚠️ 程序已暂停：${shortSummary}（请查看下方日志，处理后点击停止并重启）`;
     } else if (order.status === 'WAITING_START') {
       alertText = '⚠️ 等待人工操作：账号已登录就绪，等待手动发送 start 指令开始守候';
     } else {

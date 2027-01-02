@@ -40,7 +40,7 @@ PAUSE_ACTION_GUIDES = {
     "route_unverified": "无法确认当前预约通道类型（面签/免面谈）；请在浏览器核对预约类型并检查 portal_templates.route_calibration 后重新启动",
     "route_mismatch": "当前预约通道类型与预期不符；请在浏览器人工核对预约路线后再决定是否重启",
     "submission_unclear": "已发起预约提交但未能读取到确认页；请立刻在浏览器人工核对是否已预约成功，切勿盲目重复抢号",
-    "existing_status_unclear": "恢复核对时无法确定当前账号是否已有预约；请在浏览器确认首页/预约状态后，再发送 recheck 或点击停止并重新启动",
+    "existing_status_unclear": "恢复核对时无法确定当前账号是否已有预约；请在浏览器确认首页/预约状态后点击停止并重新启动",
     "post_missing": "日历页下拉框未加载出目标领馆选项（可能是代理超时/风控或页面接口报错）；请查看浏览器是否弹出错误提示，必要时切换代理后停止重启",
     "multiple_confirmation_links": "页面出现多个预约确认入口，无法自动判断；请在浏览器人工核对当前预约状态",
     "appointment_marker_without_link": "页面出现预约状态标识但未找到确认页入口；请在浏览器人工核对是否已有预约",
@@ -60,7 +60,7 @@ PAUSE_ACTION_GUIDES = {
     "site_network_error": "预约站网络连接异常；请检查代理链路后停止重启",
     "site_unavailable": "预约站暂时不可用；请稍后重试",
     "network_error": "网络连接异常；请检查代理链路后停止重启",
-    "busy": "页面一直处于加载中状态；请在浏览器确认页面是否卡死，必要时刷新或停止重启",
+    "busy": "页面一直处于加载中状态；请在浏览器确认页面是否卡死，必要时刷新后点击停止并重新启动",
     "iframe": "页面出现未识别的内嵌框架（可能是验证或弹窗）；请查看浏览器当前画面并处理",
     "unknown_container": "页面出现未识别的提示区域或弹窗；请查看浏览器当前画面并人工确认",
     "read_inconsistent": "连续两次读取页面状态不一致（页面仍在变化或跳转）；请在浏览器确认页面稳定后再试",
@@ -116,6 +116,8 @@ def describe_pause_action(reason: str, detail: str = "", policy: str = "EXIT_ONL
     guide = PAUSE_ACTION_GUIDES.get(detail_key) or PAUSE_ACTION_GUIDES.get(reason_key)
     if guide:
         code = detail_key if detail_key in PAUSE_ACTION_GUIDES else reason_key
+        if policy == "ENTER_RECHECK" and "recheck" not in guide:
+            return f"{guide}；处理后可发送 recheck 重新核对，或点击停止（{code}）"
         return f"{guide}（{code}）"
     msg = detail_key or reason_key or "未知原因"
     if policy == "ENTER_RECHECK":

@@ -594,6 +594,12 @@ class ManualTests(unittest.TestCase):
         self.assertIn("portal_templates", paused)
         self.assertIn("empty_state_uncalibrated", paused)
 
+        unclear_exit = describe_pause_action("existing_status_unclear", "", policy="EXIT_ONLY")
+        self.assertNotIn("recheck", unclear_exit)
+
+        sub_recheck = describe_pause_action("submission_unclear", "", policy="ENTER_RECHECK")
+        self.assertIn("recheck", sub_recheck)
+
         payment = describe_pause_action("payment_gate", "")
         self.assertIn("缴费", payment)
 

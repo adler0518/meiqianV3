@@ -675,6 +675,7 @@ class AdminHtmlTests(unittest.TestCase):
             "开始抢号",
             "是否立即",
             "停止",
+            "请查看下方日志，处理后点击停止并重启",
             "field-missing",
             "input-missing",
             "账号用户名",
