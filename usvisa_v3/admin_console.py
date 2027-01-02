@@ -130,7 +130,7 @@ def _release_rule_text(post: str) -> str:
     return "、".join(f"每{weekdays[wd]} {h:02d}:{m:02d}" for wd, h, m in entries)
 
 
-def _next_release_times(post: str) -> tuple[str | None, str | None]:
+def _next_release_times(post: str, lead_minutes: int = 10) -> tuple[str | None, str | None]:
     if not post:
         return None, None
     try:
@@ -140,7 +140,7 @@ def _next_release_times(post: str) -> tuple[str | None, str | None]:
     if rel is None:
         return None, None
     release_dt = rel.at.astimezone()
-    start_dt = release_dt - timedelta(minutes=15)
+    start_dt = release_dt - timedelta(minutes=max(1, int(lead_minutes or 10)))
     return release_dt.isoformat(timespec="seconds"), start_dt.isoformat(timespec="seconds")
 
 
@@ -599,9 +599,17 @@ class RealAdminStore:
             detail = f"当前阶段：{status_label}"
         updated_at = _mtime_iso(state_file) or _mtime_iso(entry["config_path"])
         created_at = _mtime_iso(self.master_path) or updated_at
-        next_release_at, non_immediate_start_at = _next_release_times(target_post)
         pacing = cfg.get("pacing") if isinstance(cfg.get("pacing"), dict) else {}
         start_mode = str(pacing.get("start_mode") or "before_release")
+        ready_lead_minutes = int(pacing.get("ready_lead_minutes") or 10)
+        post_release_grace_minutes = int(pacing.get("post_release_grace_minutes") or 5)
+        poll_interval_seconds = int(pacing.get("poll_interval_seconds") or 300)
+        scavenge_enabled = (
+            bool(sd["scavenge_enabled"])
+            if "scavenge_enabled" in sd and sd["scavenge_enabled"] is not None
+            else (not bool(pacing.get("only_in_release_window", True)))
+        )
+        next_release_at, non_immediate_start_at = _next_release_times(target_post, ready_lead_minutes)
         return {
             "order_id": entry["id"],
             "applicant_name": applicant_name,
@@ -655,6 +663,16 @@ class RealAdminStore:
             "next_release_at": next_release_at,
             "non_immediate_start_at": non_immediate_start_at,
             "start_mode": start_mode,
+            "scavenge_enabled": scavenge_enabled,
+            "ready_lead_minutes": ready_lead_minutes,
+            "post_release_grace_minutes": post_release_grace_minutes,
+            "poll_interval_seconds": poll_interval_seconds,
+            "watch_mode": sd.get("watch_mode"),
+            "next_poll_at": sd.get("next_poll_at"),
+            "last_check_at": sd.get("last_check_at"),
+            "last_check_post": sd.get("last_check_post"),
+            "last_check_result": sd.get("last_check_result"),
+            "budget_expires_at": sd.get("budget_expires_at"),
             "worker_running": worker_running,
             "worker_pid": worker_pid,
             "worker_exit_code": worker_exit_code,
@@ -967,7 +985,8 @@ class RealAdminStore:
                 return False, f"资料写入失败: {exc}", 500
             return True, "", 200
 
-    def start_worker(self, order_id: str, *, immediate: bool = False) -> tuple[bool, str, int]:
+    def start_worker(self, order_id: str, *, immediate: bool = False,
+                     scavenge: bool | None = None) -> tuple[bool, str, int]:
         with self._lock:
             entry = self.orders.get(order_id)
             if entry is None:
@@ -986,12 +1005,17 @@ class RealAdminStore:
             cfg = copy.deepcopy(entry["config"]) if isinstance(entry.get("config"), dict) else {}
             pacing = cfg.get("pacing") if isinstance(cfg.get("pacing"), dict) else {}
             cfg["pacing"] = pacing
+            lead_m = 10
+            pacing["ready_lead_minutes"] = lead_m
+            pacing["post_release_grace_minutes"] = int(pacing.get("post_release_grace_minutes") or 5)
+            use_scavenge = bool(scavenge) if scavenge is not None else False
+            pacing["only_in_release_window"] = not use_scavenge
             if immediate:
                 pacing["start_mode"] = "immediate"
                 pacing.pop("start_before_release_minutes", None)
             else:
                 pacing["start_mode"] = "before_release"
-                pacing["start_before_release_minutes"] = 15
+                pacing["start_before_release_minutes"] = lead_m
             try:
                 _atomic_write_private(
                     entry["config_path"],
@@ -1022,7 +1046,9 @@ class RealAdminStore:
             try:
                 log_fp = open(log_path, "a", encoding="utf-8")
                 os.chmod(log_path, 0o600)
-                mode_desc = "立即开始" if immediate else "非立即（放号前 15 分钟）"
+                mode_desc = ("立即开始" if immediate else f"定时（放号前 {lead_m} 分钟）") + (
+                    " + 开启捡漏" if use_scavenge else " + 仅放号窗口"
+                )
                 log_fp.write(f"\n=== [{_now_iso()}] 控制台启动 worker（{mode_desc}）===\n")
                 log_fp.flush()
                 proc = self._popen_factory(
@@ -1039,6 +1065,21 @@ class RealAdminStore:
             except OSError as exc:
                 return False, f"启动守候脚本失败: {exc}", 500
             self._workers[order_id] = proc
+            return True, "", 200
+
+    def check_now_worker(self, order_id: str) -> tuple[bool, str, int]:
+        with self._lock:
+            entry = self.orders.get(order_id)
+            if entry is None:
+                return False, "order not found", 404
+            proc = self._workers.get(order_id)
+            if proc is None or proc.poll() is not None or proc.stdin is None:
+                return False, "当前没有运行中的守候进程", 400
+            try:
+                proc.stdin.write("check_now\n")
+                proc.stdin.flush()
+            except OSError as exc:
+                return False, f"发送查号指令失败: {exc}", 500
             return True, "", 200
 
     def stop_worker(self, order_id: str) -> tuple[bool, str, int]:
@@ -1256,6 +1297,7 @@ code { background: #eef2f7; padding: 2px 5px; border-radius: 5px; }
 let orders = [];
 let selectedOrderId = null;
 const immediateSelection = new Map();
+const scavengeSelection = new Map();
 let POSTS = ['上海', '北京', '广州', '沈阳', '武汉'];
 const POST_RULES = {
   '上海': '每周一 15:00',
@@ -1269,6 +1311,26 @@ function isImmediateSelected(order) {
     return immediateSelection.get(order.order_id);
   }
   return order.start_mode === 'immediate';
+}
+function isScavengeSelected(order) {
+  if (scavengeSelection.has(order.order_id)) {
+    return scavengeSelection.get(order.order_id);
+  }
+  return Boolean(order.scavenge_enabled);
+}
+function fmtCountdown(iso) {
+  if (!iso) return '--';
+  const dt = new Date(iso);
+  if (Number.isNaN(dt.getTime())) return '--';
+  const sec = Math.max(0, Math.floor((dt.getTime() - Date.now()) / 1000));
+  if (sec <= 0) return '即将触发';
+  const d = Math.floor(sec / 86400);
+  const h = Math.floor((sec % 86400) / 3600);
+  const m = Math.floor((sec % 3600) / 60);
+  const s = sec % 60;
+  if (d > 0) return `${d}天 ${h}小时 ${m}分`;
+  if (h > 0) return `${h}小时 ${m}分 ${s}秒`;
+  return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
 }
 
 function esc(v) {
@@ -1527,6 +1589,7 @@ function renderControlSection(order) {
 
   const missing = order.required_missing || [];
   const immediateChecked = isImmediateSelected(order);
+  const scavengeChecked = isScavengeSelected(order);
   const row = div('controls');
 
   const startBtn = document.createElement('button');
@@ -1552,6 +1615,28 @@ function renderControlSection(order) {
   checkLabel.appendChild(document.createTextNode('是否立即'));
   row.appendChild(checkLabel);
 
+  const scavLabel = document.createElement('label');
+  scavLabel.className = 'check-option';
+  const scavBox = document.createElement('input');
+  scavBox.type = 'checkbox';
+  scavBox.id = 'scavenge-toggle';
+  scavBox.checked = scavengeChecked;
+  scavBox.disabled = !!order.worker_running;
+  scavBox.onchange = () => {
+    scavengeSelection.set(order.order_id, scavBox.checked);
+    updateModalControls(order);
+  };
+  scavLabel.appendChild(scavBox);
+  scavLabel.appendChild(document.createTextNode('开启平时捡漏'));
+  row.appendChild(scavLabel);
+
+  const checkNowBtn = document.createElement('button');
+  checkNowBtn.className = 'ghost';
+  checkNowBtn.textContent = '立即查一次';
+  checkNowBtn.disabled = !(order.worker_running && order.status === 'WATCH');
+  checkNowBtn.onclick = () => checkNowOrder(order.order_id);
+  row.appendChild(checkNowBtn);
+
   const stopBtn = document.createElement('button');
   stopBtn.className = 'danger';
   stopBtn.textContent = '停止';
@@ -1561,34 +1646,33 @@ function renderControlSection(order) {
   box.appendChild(row);
 
   const note = div('control-note');
+  const leadM = order.ready_lead_minutes || 10;
+  const graceM = order.post_release_grace_minutes || 5;
+  const pollM = Math.max(1, Math.round((order.poll_interval_seconds || 300) / 60));
   const startText = order.non_immediate_start_at ? fmtTime(order.non_immediate_start_at) : '待选择目标领馆后确定';
   const releaseText = order.next_release_at ? fmtTime(order.next_release_at) : '--';
   const ruleText = order.release_rule ? ` / ${order.release_rule}` : '';
 
   const line1 = div();
   const tag1 = document.createElement('strong');
-  tag1.textContent = '立即（勾选“是否立即”）';
+  tag1.textContent = immediateChecked ? '启动方式：立即启动' : `启动方式：定时（放号前 ${leadM} 分钟）`;
   line1.appendChild(tag1);
-  line1.appendChild(document.createTextNode('：点击“开始抢号”后现在立刻启动真实守候脚本。'));
-  if (immediateChecked) {
-    const cur = document.createElement('span');
-    cur.className = 'active-mode';
-    cur.textContent = ' [当前已选]';
-    line1.appendChild(cur);
-  }
+  line1.appendChild(document.createTextNode(
+    immediateChecked
+      ? ' — 立刻启动浏览器登录并进入日历查号（下一次放号：' + releaseText + ruleText + '）。'
+      : ` — 将在 ${startText} 自动启动（下一次放号：${releaseText}${ruleText}）。`
+  ));
   note.appendChild(line1);
 
   const line2 = div();
   const tag2 = document.createElement('strong');
-  tag2.textContent = '非立即（不勾选“是否立即”）';
+  tag2.textContent = scavengeChecked ? `捡漏退号：已开启（每 ${pollM} 分钟刷一次）` : `捡漏退号：已关闭（仅放号前 ${leadM} 分 ~ 后 ${graceM} 分）`;
   line2.appendChild(tag2);
-  line2.appendChild(document.createTextNode(`：在目标放号前 15 分钟自动开始；非立即具体开始时间：${startText}（下一次放号：${releaseText}${ruleText}）。`));
-  if (!immediateChecked) {
-    const cur = document.createElement('span');
-    cur.className = 'active-mode';
-    cur.textContent = ' [当前已选]';
-    line2.appendChild(cur);
-  }
+  line2.appendChild(document.createTextNode(
+    scavengeChecked
+      ? ' — 平时低频扫退号有号即抢，临近放号自动切高频冲刺。'
+      : ' — 不在放号窗口或放号结束无号时自动停止，不空转、不无意义重试。'
+  ));
   note.appendChild(line2);
   box.appendChild(note);
 
@@ -1602,7 +1686,33 @@ function renderControlSection(order) {
     live.appendChild(line);
   };
   const showManual = Boolean(order.worker_running && (order.manual_reason || order.status === 'MANUAL_WAIT' || order.status === 'PAUSED' || order.status === 'WAITING_START'));
+  let modeLabel = order.watch_mode || '';
+  if (!modeLabel) {
+    if (order.status === 'SCHEDULED_WAIT') modeLabel = `定时待机中（放号前 ${leadM} 分钟启动）`;
+    else if (order.status === 'WATCH') modeLabel = scavengeChecked ? `捡漏守候中（每 ${pollM} 分钟刷一次，有号即抢）` : '放号前守候中';
+    else if (order.status === 'FAST_READ' || order.status === 'HIT' || order.status === 'SUBMITTING') modeLabel = '放号冲刺中';
+  } else if (modeLabel === '捡漏守候中') {
+    modeLabel = `捡漏守候中（每 ${pollM} 分钟刷一次，有号即抢）`;
+  }
+  if (modeLabel) addLive('当前模式', modeLabel);
   addLive('实时状态', order.detail || '');
+  if (order.last_check_at || order.last_check_result) {
+    const chkParts = [];
+    if (order.last_check_at) chkParts.push(fmtTime(order.last_check_at));
+    if (order.last_check_post) chkParts.push(order.last_check_post);
+    if (order.last_check_result) chkParts.push(order.last_check_result);
+    addLive('最近查号', chkParts.join(' ｜ '));
+  }
+  if (order.worker_running && order.next_poll_at && scavengeChecked) {
+    addLive('下次查号', `${fmtCountdown(order.next_poll_at)} 后（${fmtTime(order.next_poll_at)}）`);
+  }
+  if (order.worker_running && order.budget_expires_at) {
+    const remMin = Math.max(0, Math.round((new Date(order.budget_expires_at).getTime() - Date.now()) / 60000));
+    addLive('会话剩余', `剩余 ${remMin} 分钟（${fmtTime(order.budget_expires_at)} 到期）`);
+  }
+  if (order.next_release_at) {
+    addLive('下次放号', `${fmtTime(order.next_release_at)}（${fmtCountdown(order.next_release_at)}后${ruleText}）`);
+  }
   addLive('浏览器', order.chrome_running ? `运行中（PID ${order.chrome_pid}）` : '未运行');
   let egressText = '—';
   if (order.worker_running) {
@@ -2023,15 +2133,33 @@ async function startOrder(orderId) {
   if (!saved) return;
   const order = findOrder();
   const immediate = order ? isImmediateSelected(order) : false;
+  const scavenge = order ? isScavengeSelected(order) : false;
   const resp = await fetch('/api/action', {
     method: 'POST',
     headers: {'Content-Type': 'application/json'},
     cache: 'no-store',
-    body: JSON.stringify({order_id: orderId, action: 'start', immediate}),
+    body: JSON.stringify({order_id: orderId, action: 'start', immediate, scavenge}),
   });
   const data = await resp.json();
   if (!data.ok) {
     alert(data.error || '启动失败');
+    return;
+  }
+  orders = data.orders || [];
+  renderSummary();
+  renderRows();
+  updateModalControls(findOrder());
+}
+async function checkNowOrder(orderId) {
+  const resp = await fetch('/api/action', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    cache: 'no-store',
+    body: JSON.stringify({order_id: orderId, action: 'check_now'}),
+  });
+  const data = await resp.json();
+  if (!data.ok) {
+    alert(data.error || '发送查号指令失败');
     return;
   }
   orders = data.orders || [];
@@ -2291,7 +2419,18 @@ class AdminHandler(BaseHTTPRequestHandler):
             self._send_json(200, {"ok": True, "orders": self.store.snapshot()})
             return
         if action == "start":
-            ok, error, code = self.store.start_worker(order_id, immediate=bool(payload.get("immediate")))
+            ok, error, code = self.store.start_worker(
+                order_id,
+                immediate=bool(payload.get("immediate")),
+                scavenge=payload.get("scavenge"),
+            )
+            if not ok:
+                self._send_json(code, {"ok": False, "error": error})
+                return
+            self._send_json(200, {"ok": True, "orders": self.store.snapshot()})
+            return
+        if action == "check_now":
+            ok, error, code = self.store.check_now_worker(order_id)
             if not ok:
                 self._send_json(code, {"ok": False, "error": error})
                 return

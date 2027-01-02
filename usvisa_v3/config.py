@@ -37,6 +37,7 @@ class Pacing:
     manual_start: bool = False
     start_mode: str = "immediate"
     start_before_release_minutes: int | None = None
+    post_release_grace_minutes: int = 5
 
 
 @dataclass(frozen=True)
@@ -373,6 +374,7 @@ def load_config(config_path, secrets_path, workdir, instance_id: str = "default"
     if not (ready_lead > warmup > 0):
         raise ConfigError("pacing 需满足 ready_lead_minutes > warmup_minutes > 0")
     window_s = _require_int(pacing_raw.get("release_window_seconds", 30), "release_window_seconds", 1)
+    grace_m = _require_int(pacing_raw.get("post_release_grace_minutes", 5), "post_release_grace_minutes", 1)
     poll_s = _require_int(pacing_raw.get("poll_interval_seconds", 300), "poll_interval_seconds", 30)
     if poll_s > (ready_lead - warmup) * 60:
         raise ConfigError("poll_interval_seconds 不能超过 (ready_lead_minutes - warmup_minutes) * 60")
@@ -414,6 +416,7 @@ def load_config(config_path, secrets_path, workdir, instance_id: str = "default"
         night_rest=night, jitter=bool(pacing_raw.get("jitter", True)),
         manual_start=bool(pacing_raw.get("manual_start", False)),
         start_mode=start_mode, start_before_release_minutes=start_before,
+        post_release_grace_minutes=grace_m,
     )
     _validate_night(posts, overrides, pacing)
 

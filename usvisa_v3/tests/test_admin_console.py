@@ -570,16 +570,30 @@ class RealStoreTests(unittest.TestCase):
                 self.assertTrue(snap["worker_running"])
                 self.assertEqual(snap["worker_pid"], 43210)
 
+                ok, error, code = store.check_now_worker("gj_shanghai")
+                self.assertTrue(ok, error)
+                self.assertEqual(code, 200)
+
                 ok, error, code = store.stop_worker("gj_shanghai")
                 self.assertTrue(ok, error)
                 self.assertEqual(code, 200)
-                self.assertEqual(spawned[0].stdin.written, ["exit\n"])
+                self.assertEqual(spawned[0].stdin.written, ["check_now\n", "exit\n"])
 
-                ok, error, code = store.start_worker("gj_shanghai", immediate=False)
+                ok, error, code = store.start_worker("gj_shanghai", immediate=False, scavenge=False)
                 self.assertTrue(ok, error)
                 saved = json.loads(config_path.read_text(encoding="utf-8"))
                 self.assertEqual(saved["pacing"]["start_mode"], "before_release")
-                self.assertEqual(saved["pacing"]["start_before_release_minutes"], 15)
+                self.assertEqual(saved["pacing"]["start_before_release_minutes"], 10)
+                self.assertEqual(saved["pacing"]["ready_lead_minutes"], 10)
+                self.assertEqual(saved["pacing"]["post_release_grace_minutes"], 5)
+                self.assertTrue(saved["pacing"]["only_in_release_window"])
+
+                ok, error, code = store.stop_worker("gj_shanghai")
+                self.assertTrue(ok, error)
+                ok, error, code = store.start_worker("gj_shanghai", immediate=True, scavenge=True)
+                self.assertTrue(ok, error)
+                saved = json.loads(config_path.read_text(encoding="utf-8"))
+                self.assertFalse(saved["pacing"]["only_in_release_window"])
 
     def test_public_reflects_live_status_json_chrome_egress_manual(self):
         with tempfile.TemporaryDirectory() as tmp:

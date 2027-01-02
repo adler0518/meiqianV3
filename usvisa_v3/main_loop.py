@@ -47,7 +47,7 @@ from .probes import member_fingerprint
 from .redact import Redactor
 from .registry import ActiveRegistry, Claim, RegistryConflict
 from .relay import Relay
-from .releases import CHINA, Release, in_night, next_release_for_start
+from .releases import CHINA, Release, in_night, next_release_for_start, releases_of
 from .reschedule import ProbeConfiguredAdapter, bootstrap_or_compare
 from .scheduler import RecoveryDecision, Scheduler
 from .state import (
@@ -336,6 +336,7 @@ class InstanceRunner:
         self._enter_requested = threading.Event()
         self._recheck_requested = threading.Event()
         self._start_requested = threading.Event()
+        self._check_now_requested = threading.Event()
         self._stdin_event_sent = False
 
         self._prev_run_id = None
@@ -563,6 +564,10 @@ class InstanceRunner:
         if cmd == "start":
             self._start_requested.set()
             self._emit("INFO", "start_requested")
+            return
+        if cmd == "check_now":
+            self._check_now_requested.set()
+            self._emit("INFO", "check_now_requested")
             return
 
     def _poll_stop(self) -> str:
@@ -1885,6 +1890,111 @@ class InstanceRunner:
                 pass
         return str(getattr(action, "detail", "") or "") or "守候中"
 
+    def _in_release_guard_window(self, now_lb) -> tuple[bool, str]:
+        """统一时间窗判断：当前是否处于 [放号前 ready_lead, 放号后 post_release_grace] 内。"""
+        approaching_fn = getattr(self._scheduler, "approaching", None)
+        if callable(approaching_fn):
+            try:
+                if approaching_fn(now_lb) is not None:
+                    return True, "in_window"
+            except Exception:
+                pass
+        lead = timedelta(minutes=int(getattr(self.cfg.pacing, "ready_lead_minutes", 15) or 15))
+        grace = timedelta(minutes=int(getattr(self.cfg.pacing, "post_release_grace_minutes", 5) or 5))
+        win_s = float(getattr(self.cfg.pacing, "release_window_seconds", 30) or 30)
+        just_ended = False
+        lookback = now_lb - timedelta(minutes=max(grace.total_seconds() / 60.0 + 30.0, 35.0))
+        for post in (self.cfg.posts or ()):
+            try:
+                rels = releases_of(post, lookback, 3, self.cfg.release_overrides, win_s)
+            except Exception:
+                continue
+            for rel in rels:
+                start_at = rel.at - lead
+                end_at = max(rel.end, rel.at + grace)
+                if start_at <= now_lb <= end_at:
+                    return True, "in_window"
+                if end_at < now_lb <= end_at + timedelta(minutes=30):
+                    just_ended = True
+        return False, ("post_release_ended" if just_ended else "too_early")
+
+    def _format_check_result(self, sample) -> str:
+        """将最近一次日历检查样本/原生弹窗摘要为易读中文结果。"""
+        last_dialog = getattr(self._page, "last_dialog", None) if self._page is not None else None
+        dialog_msg = str(last_dialog.get("message") or "").strip() if isinstance(last_dialog, dict) else ""
+        if isinstance(sample, dict):
+            kind = str(sample.get("kind") or "")
+            dates = sample.get("dates") if isinstance(sample.get("dates"), list) else []
+            if kind == "empty":
+                return "无可用时段"
+            if kind == "calendar" and dates:
+                return f"发现 {len(dates)} 个可约日期（最早 {dates[0]}）"
+            if dialog_msg:
+                m = re.search(r"PSE\d+", dialog_msg, re.IGNORECASE)
+                if m:
+                    return f"官网接口异常（{m.group(0).upper()}）"
+                short = dialog_msg if len(dialog_msg) <= 36 else dialog_msg[:33] + "..."
+                return f"官网提示：{short}"
+            if kind == "calendar":
+                return "暂无可约日期"
+            if kind == "choose_post":
+                return "未选择领馆"
+            if kind == "loading":
+                return "页面加载中"
+            if kind == "access":
+                return "不在日历页"
+            return kind or "未知状态"
+        if dialog_msg:
+            m = re.search(r"PSE\d+", dialog_msg, re.IGNORECASE)
+            if m:
+                return f"官网接口异常（{m.group(0).upper()}）"
+        return "未读取到日历结果"
+
+    def _compute_watch_mode(self, now_lb) -> str:
+        active_fn = getattr(self._scheduler, "active_release", None)
+        if callable(active_fn):
+            try:
+                if active_fn(now_lb) is not None:
+                    return "放号冲刺中"
+            except Exception:
+                pass
+        in_win, _ = self._in_release_guard_window(now_lb)
+        if in_win:
+            return "放号前守候中"
+        if not self.cfg.pacing.only_in_release_window:
+            is_night_fn = getattr(self._scheduler, "is_night", None)
+            if callable(is_night_fn):
+                try:
+                    if is_night_fn(now_lb, self._clock.now_ub(), self.cfg.pacing.night_rest):
+                        return "夜间休眠中"
+                except Exception:
+                    pass
+            return "捡漏守候中"
+        return "放号窗口外"
+
+    def _record_check_status(self, sample, post: str, now_lb, now_mono: float) -> None:
+        if self._status is None:
+            return
+        scavenge = not bool(self.cfg.pacing.only_in_release_window)
+        next_poll_iso = None
+        due_mono = getattr(self._scheduler, "next_regular_due_mono", None)
+        if scavenge and due_mono is not None:
+            delta = max(0.0, float(due_mono) - float(now_mono))
+            next_poll_iso = (now_lb + timedelta(seconds=delta)).isoformat(timespec="seconds")
+        try:
+            self._status.update(
+                scavenge_enabled=scavenge,
+                watch_mode=self._compute_watch_mode(now_lb),
+                next_poll_at=next_poll_iso,
+                last_check_at=now_lb.isoformat(timespec="seconds"),
+                last_check_post=post or (self.cfg.posts[0] if self.cfg.posts else ""),
+                last_check_result=self._format_check_result(sample),
+                ready_lead_minutes=int(self.cfg.pacing.ready_lead_minutes),
+                post_release_grace_minutes=int(getattr(self.cfg.pacing, "post_release_grace_minutes", 5)),
+            )
+        except Exception:
+            pass
+
     def _ensure_watch_calendar_ready(self, rule, sample):
         """进入守候时：若仍在首页则自动跳转日历页；若日历页未选领馆则自动选择目标领馆。"""
         kind = sample.get("kind") if isinstance(sample, dict) else None
@@ -1997,6 +2107,31 @@ class InstanceRunner:
                 except Exception:
                     pass
             self._watch_started = True
+            now_watch = self._mono()
+            now_lb_watch = self._clock.now_lb()
+            self._record_check_status(sample, self.cfg.posts[0], now_lb_watch, now_watch)
+            # 若刚进入守候就已经命中可约时段，立即尝试抢号（不区分定时/立即/捡漏）
+            if isinstance(sample, dict) and sample.get("kind") == "calendar":
+                try:
+                    dec0 = filter_mod.screening_step(sample, rule, self._scheduler.screening, now_lb_watch)
+                except Exception:
+                    dec0 = None
+                if isinstance(dec0, filter_mod.ReadyHit):
+                    self._stage(f"[程序] 守候启动命中可约时段：{dec0.hit.post} {dec0.hit.date} {dec0.hit.time_slot or ''}，正在尝试提交预约…")
+                    bres0 = _call_compat(self._booker.handle_hit, dec0.hit, now_lb=now_lb_watch)
+                    if str(getattr(bres0, "action", "") or "") == "success":
+                        return ("DONE", {})
+            # 统一时间窗判定：未开启捡漏且不在 [放号前 ready_lead, 放号后 grace] 内 -> 查完无号直接自动停止
+            if self.cfg.pacing.only_in_release_window and not bool(self._state.data.get("pending_intent")):
+                in_win, phase = self._in_release_guard_window(now_lb_watch)
+                if not in_win:
+                    res_text = self._format_check_result(sample)
+                    if phase == "post_release_ended":
+                        stop_msg = f"本轮放号窗口已结束（未开启捡漏，结果：{res_text}），已自动停止"
+                    else:
+                        stop_msg = f"当前不在放号窗口内（未开启捡漏，结果：{res_text}），已自动停止"
+                    self._stage(stop_msg)
+                    raise _StopReq(0, "outside_release_window", None, "STOPPED", stop_msg)
         while True:
             self._check_stop()
             now = self._mono()
@@ -2009,6 +2144,21 @@ class InstanceRunner:
             if preq is not None:
                 raise preq
             now_lb = self._clock.now_lb()
+            if self._check_now_requested.is_set():
+                self._check_now_requested.clear()
+                post_now = self.cfg.posts[self._scheduler.rotation_index % len(self.cfg.posts)]
+                self._stage(f"[人工] 收到「立即查一次」指令，正在刷新 {post_now} 日历…")
+                res_now = _call_compat(self._scheduler.run_regular_refresh, post_now,
+                                       now_lb=now_lb, now_mono=now)
+                s_now = getattr(res_now, "sample", None) if res_now is not None else None
+                self._record_check_status(s_now, post_now, self._clock.now_lb(), self._mono())
+                nxt_now = self._handle_exec_result(res_now, action_name="regular_refresh",
+                                                   post=post_now, release=None, release_at="")
+                if nxt_now is not None:
+                    return nxt_now
+                if isinstance(s_now, dict):
+                    self._watch_progress_update(s_now, self._mono())
+                continue
             planned = self._planned_release
             dec = _call_compat(self._scheduler.check_planned_release, planned, now_lb, now)
             if dec is not None:
@@ -2046,9 +2196,28 @@ class InstanceRunner:
                     if nxt is not None:
                         return nxt
                     continue
+                if reason == "only_in_release_window" and not pending:
+                    in_win, phase = self._in_release_guard_window(now_lb)
+                    if not in_win:
+                        stop_msg = ("本轮放号窗口已结束（未开启捡漏），已自动停止"
+                                    if phase == "post_release_ended"
+                                    else "当前不在放号窗口内（未开启捡漏），已自动停止")
+                        self._stage(stop_msg)
+                        raise _StopReq(0, "outside_release_window", None, "STOPPED", stop_msg)
                 wait_text = self._wait_detail(action, now_lb)
                 if self._status is not None:
-                    self._status.update(step="watch", detail=wait_text)
+                    scavenge = not bool(self.cfg.pacing.only_in_release_window)
+                    due_mono = getattr(self._scheduler, "next_regular_due_mono", None)
+                    next_poll_iso = (
+                        (now_lb + timedelta(seconds=max(0.0, float(due_mono) - float(now)))).isoformat(timespec="seconds")
+                        if scavenge and due_mono is not None else None
+                    )
+                    self._status.update(
+                        step="watch", detail=wait_text,
+                        scavenge_enabled=scavenge,
+                        watch_mode=self._compute_watch_mode(now_lb),
+                        next_poll_at=next_poll_iso,
+                    )
                 self._step_once(f"watch_wait:{reason}", f"守候等待：{wait_text}")
                 # 低频心跳：无论状态是否变化，每 5 分钟输出一条，便于事后核对
                 # 守候期间的状态与耗时（发现流程停滞或检查性能问题）
@@ -2118,6 +2287,8 @@ class InstanceRunner:
             elif name == "regular_refresh":
                 res = _call_compat(self._scheduler.run_regular_refresh, post or None,
                                    now_lb=now_lb, now_mono=now)
+                self._record_check_status(getattr(res, "sample", None) if res is not None else None,
+                                          post or self.cfg.posts[0], self._clock.now_lb(), self._mono())
                 nxt = self._handle_exec_result(res, action_name="regular_refresh", post=post,
                                                release=rel, release_at=release_at)
             elif name == "fast_read":

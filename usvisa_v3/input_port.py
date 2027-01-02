@@ -4,7 +4,7 @@ from __future__ import annotations
 import sys
 import threading
 
-WORKER_COMMANDS = {"ack", "recheck", "start", "exit"}
+WORKER_COMMANDS = {"ack", "recheck", "start", "exit", "check_now"}
 
 
 class InputPort:

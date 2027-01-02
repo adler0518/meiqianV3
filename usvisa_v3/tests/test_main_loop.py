@@ -851,6 +851,58 @@ class ResolveFallbackTests(unittest.TestCase):
         self.assertTrue(callable(main_loop._resolve("probe_egress")))
 
 
+class UnifiedWindowAndCheckNowTests(unittest.TestCase):
+    def test_format_check_result_and_check_now_command(self):
+        import threading
+        from types import SimpleNamespace
+        from usvisa_v3.main_loop import InstanceRunner
+        runner = InstanceRunner.__new__(InstanceRunner)
+        runner.mode = "worker"
+        runner._stop_flag = threading.Event()
+        runner._stop_kind = ""
+        runner._recheck_requested = threading.Event()
+        runner._start_requested = threading.Event()
+        runner._check_now_requested = threading.Event()
+        runner._alerts = None
+        runner._in_scheduled_wait = lambda: False
+        runner._emit = lambda *a, **k: None
+        runner._page = SimpleNamespace(last_dialog={"type": "alert", "message": "目前无法加载可预约日期。错误代码 PSE0501。"})
+        self.assertEqual(runner._format_check_result({"kind": "empty"}), "无可用时段")
+        self.assertEqual(runner._format_check_result({"kind": "calendar", "dates": ["2027-02-10"]}),
+                         "发现 1 个可约日期（最早 2027-02-10）")
+        self.assertEqual(runner._format_check_result({"kind": "calendar", "dates": []}),
+                         "官网接口异常（PSE0501）")
+        runner._on_command("check_now")
+        self.assertTrue(runner._check_now_requested.is_set())
+
+    def test_in_release_guard_window_phases(self):
+        from datetime import timezone
+        from types import SimpleNamespace
+        from usvisa_v3.main_loop import InstanceRunner
+        runner = InstanceRunner.__new__(InstanceRunner)
+        runner._scheduler = SimpleNamespace(approaching=lambda now: None)
+        runner.cfg = SimpleNamespace(
+            posts=("上海",),
+            release_overrides={},
+            pacing=SimpleNamespace(ready_lead_minutes=10, post_release_grace_minutes=5,
+                                   release_window_seconds=30),
+        )
+        # 上海每周一 15:00（2027-01-04 是周一）
+        tz = timezone(timedelta(hours=8))
+        # 放号前 20 分钟 -> too_early
+        self.assertEqual(runner._in_release_guard_window(datetime(2027, 1, 4, 14, 40, tzinfo=tz)),
+                         (False, "too_early"))
+        # 放号前 8 分钟 -> in_window
+        self.assertEqual(runner._in_release_guard_window(datetime(2027, 1, 4, 14, 52, tzinfo=tz)),
+                         (True, "in_window"))
+        # 放号后 3 分钟 -> in_window
+        self.assertEqual(runner._in_release_guard_window(datetime(2027, 1, 4, 15, 3, tzinfo=tz)),
+                         (True, "in_window"))
+        # 放号后 10 分钟 -> post_release_ended
+        self.assertEqual(runner._in_release_guard_window(datetime(2027, 1, 4, 15, 10, tzinfo=tz)),
+                         (False, "post_release_ended"))
+
+
 class _DummyLock:
     def __init__(self):
         self.acquired = False

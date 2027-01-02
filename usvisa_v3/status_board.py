@@ -39,6 +39,9 @@ VIEW_FIELDS = (
     "release_at", "last_release_at", "highlight",
     "run_elapsed_seconds", "lifetime_hard_cap_at", "caffeinate_pid", "last_screenshot",
     "late_recovered_at",
+    "scavenge_enabled", "watch_mode", "next_poll_at",
+    "last_check_at", "last_check_post", "last_check_result",
+    "ready_lead_minutes", "post_release_grace_minutes",
 )
 
 _STATE_DISPLAY = {
