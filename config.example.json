@@ -55,6 +55,7 @@
     "evidence_retention_days": 30,
     "alert_repeat_seconds": 300,
     "alert_max_repeats": 20,
-    "window_on_exit": "close"
+    "window_on_exit": "close",
+    "auto_challenge_click": false
   }
 }

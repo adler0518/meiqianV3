@@ -609,6 +609,8 @@ class RealAdminStore:
             if "scavenge_enabled" in sd and sd["scavenge_enabled"] is not None
             else (not bool(pacing.get("only_in_release_window", True)))
         )
+        runtime = cfg.get("runtime") if isinstance(cfg.get("runtime"), dict) else {}
+        auto_challenge_click = bool(runtime.get("auto_challenge_click", False))
         next_release_at, non_immediate_start_at = _next_release_times(target_post, ready_lead_minutes)
         return {
             "order_id": entry["id"],
@@ -664,6 +666,7 @@ class RealAdminStore:
             "non_immediate_start_at": non_immediate_start_at,
             "start_mode": start_mode,
             "scavenge_enabled": scavenge_enabled,
+            "auto_challenge_click": auto_challenge_click,
             "ready_lead_minutes": ready_lead_minutes,
             "post_release_grace_minutes": post_release_grace_minutes,
             "poll_interval_seconds": poll_interval_seconds,
@@ -986,7 +989,7 @@ class RealAdminStore:
             return True, "", 200
 
     def start_worker(self, order_id: str, *, immediate: bool = False,
-                     scavenge: bool | None = None) -> tuple[bool, str, int]:
+                     scavenge: bool | None = None, auto_click: bool | None = None) -> tuple[bool, str, int]:
         with self._lock:
             entry = self.orders.get(order_id)
             if entry is None:
@@ -1005,11 +1008,15 @@ class RealAdminStore:
             cfg = copy.deepcopy(entry["config"]) if isinstance(entry.get("config"), dict) else {}
             pacing = cfg.get("pacing") if isinstance(cfg.get("pacing"), dict) else {}
             cfg["pacing"] = pacing
+            runtime = cfg.get("runtime") if isinstance(cfg.get("runtime"), dict) else {}
+            cfg["runtime"] = runtime
             lead_m = 10
             pacing["ready_lead_minutes"] = lead_m
             pacing["post_release_grace_minutes"] = int(pacing.get("post_release_grace_minutes") or 5)
             use_scavenge = bool(scavenge) if scavenge is not None else False
             pacing["only_in_release_window"] = not use_scavenge
+            use_auto_click = bool(auto_click) if auto_click is not None else False
+            runtime["auto_challenge_click"] = use_auto_click
             if immediate:
                 pacing["start_mode"] = "immediate"
                 pacing.pop("start_before_release_minutes", None)
@@ -1048,7 +1055,7 @@ class RealAdminStore:
                 os.chmod(log_path, 0o600)
                 mode_desc = ("立即开始" if immediate else f"定时（放号前 {lead_m} 分钟）") + (
                     " + 开启捡漏" if use_scavenge else " + 仅放号窗口"
-                )
+                ) + (" + 自动过验证" if use_auto_click else " + 人工验证")
                 log_fp.write(f"\n=== [{_now_iso()}] 控制台启动 worker（{mode_desc}）===\n")
                 log_fp.flush()
                 proc = self._popen_factory(
@@ -1298,6 +1305,7 @@ let orders = [];
 let selectedOrderId = null;
 const immediateSelection = new Map();
 const scavengeSelection = new Map();
+const autoClickSelection = new Map();
 let POSTS = ['上海', '北京', '广州', '沈阳', '武汉'];
 const POST_RULES = {
   '上海': '每周一 15:00',
@@ -1317,6 +1325,12 @@ function isScavengeSelected(order) {
     return scavengeSelection.get(order.order_id);
   }
   return Boolean(order.scavenge_enabled);
+}
+function isAutoClickSelected(order) {
+  if (autoClickSelection.has(order.order_id)) {
+    return autoClickSelection.get(order.order_id);
+  }
+  return Boolean(order.auto_challenge_click);
 }
 function fmtCountdown(iso) {
   if (!iso) return '--';
@@ -1590,6 +1604,7 @@ function renderControlSection(order) {
   const missing = order.required_missing || [];
   const immediateChecked = isImmediateSelected(order);
   const scavengeChecked = isScavengeSelected(order);
+  const autoClickChecked = isAutoClickSelected(order);
   const row = div('controls');
 
   const startBtn = document.createElement('button');
@@ -1629,6 +1644,21 @@ function renderControlSection(order) {
   scavLabel.appendChild(scavBox);
   scavLabel.appendChild(document.createTextNode('开启平时捡漏'));
   row.appendChild(scavLabel);
+
+  const autoClickLabel = document.createElement('label');
+  autoClickLabel.className = 'check-option';
+  const autoClickBox = document.createElement('input');
+  autoClickBox.type = 'checkbox';
+  autoClickBox.id = 'auto-click-toggle';
+  autoClickBox.checked = autoClickChecked;
+  autoClickBox.disabled = !!order.worker_running;
+  autoClickBox.onchange = () => {
+    autoClickSelection.set(order.order_id, autoClickBox.checked);
+    updateModalControls(order);
+  };
+  autoClickLabel.appendChild(autoClickBox);
+  autoClickLabel.appendChild(document.createTextNode('自动过验证'));
+  row.appendChild(autoClickLabel);
 
   const checkNowBtn = document.createElement('button');
   checkNowBtn.className = 'ghost';
@@ -1674,6 +1704,17 @@ function renderControlSection(order) {
       : ' — 不在放号窗口或放号结束无号时自动停止，不空转、不无意义重试。'
   ));
   note.appendChild(line2);
+
+  const line3 = div();
+  const tag3 = document.createElement('strong');
+  tag3.textContent = autoClickChecked ? '自动过验证：已开启（单次拟人点击，失败回退人工）' : '自动过验证：已关闭（首屏 CF 挑战等待人工勾选）';
+  line3.appendChild(tag3);
+  line3.appendChild(document.createTextNode(
+    autoClickChecked
+      ? ' — 启动后遇到托管复选框自动点击一次，结果按页面反馈判定（复选框重现即失败）；连续 2 次失败自动降级纯人工，人工通过一次即恢复。'
+      : ' — 保持原有行为：挑战页仅提示，由人工在浏览器中完成验证。'
+  ));
+  note.appendChild(line3);
   box.appendChild(note);
 
   const live = div('live-status');
@@ -2134,11 +2175,12 @@ async function startOrder(orderId) {
   const order = findOrder();
   const immediate = order ? isImmediateSelected(order) : false;
   const scavenge = order ? isScavengeSelected(order) : false;
+  const autoClick = order ? isAutoClickSelected(order) : false;
   const resp = await fetch('/api/action', {
     method: 'POST',
     headers: {'Content-Type': 'application/json'},
     cache: 'no-store',
-    body: JSON.stringify({order_id: orderId, action: 'start', immediate, scavenge}),
+    body: JSON.stringify({order_id: orderId, action: 'start', immediate, scavenge, auto_click: autoClick}),
   });
   const data = await resp.json();
   if (!data.ok) {
@@ -2423,6 +2465,7 @@ class AdminHandler(BaseHTTPRequestHandler):
                 order_id,
                 immediate=bool(payload.get("immediate")),
                 scavenge=payload.get("scavenge"),
+                auto_click=payload.get("auto_click"),
             )
             if not ok:
                 self._send_json(code, {"ok": False, "error": error})

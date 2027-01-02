@@ -47,6 +47,8 @@ def default_state(instance_id: str) -> dict:
         "done_at": None,
         "last_run_id": None,
         "history": [],
+        # CF 挑战自动点击：连续失败计数（≥3 次降级纯人工，人工通过一次后重置）
+        "auto_click_fail_streak": 0,
     }
 
 

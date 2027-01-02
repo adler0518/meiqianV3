@@ -47,6 +47,8 @@ class RuntimeSettings:
     alert_repeat_seconds: int = 300
     alert_max_repeats: int = 20
     window_on_exit: str = "close"
+    # CF 挑战自动点击（插拔式）：默认关闭；关闭时自动点击模块不得被实例化
+    auto_challenge_click: bool = False
 
 
 @dataclass(repr=False)
@@ -489,11 +491,15 @@ def load_config(config_path, secrets_path, workdir, instance_id: str = "default"
     runtime_raw = raw.get("runtime") or {}
     if not isinstance(runtime_raw, dict):
         raise ConfigError("runtime 格式非法")
+    auto_click_raw = runtime_raw.get("auto_challenge_click", False)
+    if not isinstance(auto_click_raw, bool):
+        raise ConfigError("runtime.auto_challenge_click 仅支持 true 或 false")
     runtime = RuntimeSettings(
         evidence_retention_days=_require_int(runtime_raw.get("evidence_retention_days", 30), "evidence_retention_days", 0),
         alert_repeat_seconds=_require_int(runtime_raw.get("alert_repeat_seconds", 300), "alert_repeat_seconds", 5),
         alert_max_repeats=_require_int(runtime_raw.get("alert_max_repeats", 20), "alert_max_repeats", 1),
         window_on_exit=runtime_raw.get("window_on_exit", "close"),
+        auto_challenge_click=auto_click_raw,
     )
     if runtime.window_on_exit not in {"close", "keep"}:
         raise ConfigError("window_on_exit 仅支持 close 或 keep")

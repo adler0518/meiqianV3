@@ -218,6 +218,42 @@ class StaticRedlineTests(unittest.TestCase):
             self.assertNotIn("for instance in instances", text)
             self.assertNotIn("all_instances", text)
 
+    def test_static_auto_click_module_gated(self):
+        """自动过验证插拔式门控：只允许 main_loop._build_auto_clicker 惰性导入与引用。"""
+        main_loop = _read(SRC / "main_loop.py")
+        tree = ast.parse(main_loop)
+        builder = None
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ClassDef):
+                for child in node.body:
+                    if isinstance(child, ast.FunctionDef) and child.name == "_build_auto_clicker":
+                        builder = ast.get_source_segment(main_loop, child)
+        self.assertIsNotNone(builder, "main_loop 必须保留 _build_auto_clicker 门控入口")
+        self.assertIn("ChallengeAutoClicker", builder)
+        self.assertIn("auto_challenge_click", builder)
+        # 模块级不允许 import challenge_click（必须函数内惰性导入，开关关闭零加载）
+        for node in tree.body:
+            if isinstance(node, (ast.Import, ast.ImportFrom)):
+                seg = ast.get_source_segment(main_loop, node) or ""
+                self.assertNotIn("challenge_click", seg)
+        # 生产代码中除 main_loop 外任何模块不得导入/引用自动点击模块
+        for path in SRC.glob("*.py"):
+            if path.name in {"main_loop.py", "challenge_click.py"}:
+                continue
+            text = _read(path)
+            for token in ["from .challenge_click", "import challenge_click",
+                          "ChallengeAutoClicker"]:
+                self.assertNotIn(token, text, f"{path.name}:{token}")
+
+    def test_static_challenge_click_no_js_injection(self):
+        """challenge_click 只允许 CDP 协议域（DOM/Input），禁止任何 JS 注入。"""
+        text = _read(SRC / "challenge_click.py")
+        for token in ["run_js", "Runtime.evaluate", "Page.evaluate", "callFunctionOn",
+                      "Runtime.callFunctionOn", ".click()", "elements("]:
+            self.assertNotIn(token, text, token)
+        self.assertIn("DOM.getDocument", text)
+        self.assertIn("Input.dispatchMouseEvent", text)
+
 
 if __name__ == "__main__":
     unittest.main()

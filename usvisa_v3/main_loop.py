@@ -2827,6 +2827,9 @@ class InstanceRunner:
     # ---- 人工门 ----
     def _step_manual(self, ctx):
         paused_streak = 0
+        aclicker = self._build_auto_clicker()
+        aclick_failed_reported = False
+        challenge_group = {"first_screen_challenge", "cf_challenge", "challenge", "site_challenge"}
         while True:
             self._check_stop()
             now = self._mono()
@@ -2864,7 +2867,16 @@ class InstanceRunner:
             if pk == "manual":
                 reason = str(getattr(poll, "reason", "") or "") or self._manual.reason or "challenge"
                 detail = str(getattr(poll, "detail", "") or "")
-                challenge_group = {"first_screen_challenge", "cf_challenge", "challenge", "site_challenge"}
+                # 自动过验证（插拔式）：仅开关开启且未降级时执行，每次进入人工门最多点击 1 次；
+                # 点击后由 clicker 按页面反馈观察（复选框重现/超时 → failed），页面恢复由 recovered 分支结算
+                if aclicker is not None and reason in challenge_group:
+                    was_pending = aclicker.result == "pending"
+                    aclicker.on_challenge_active(now)
+                    if was_pending and aclicker.result == "failed" and not aclick_failed_reported:
+                        aclick_failed_reported = True
+                        self._emit("WARNING",
+                                   f"自动过验证：点击后未能通过（{aclicker.fail_reason}），回退人工")
+                        self._auto_click_streak_incr()
                 same_challenge = (self._manual.active
                                   and self._manual.reason in challenge_group
                                   and reason in challenge_group)
@@ -2936,9 +2948,10 @@ class InstanceRunner:
                                 release_at=str(ctx.get("release_at") or ""),
                                 release=ctx.get("release"))
             if pk in {"recovered_login", "recovered_calendar"}:
+                old_reason = self._manual.reason or pk
+                self._auto_click_on_recovered(aclicker, old_reason, challenge_group)
                 pause_started = self._manual.since_iso or self._now_iso()
                 resume_at = self._now_iso()
-                old_reason = self._manual.reason or pk
                 try:
                     self._manual.leave()
                 except Exception:
@@ -2967,6 +2980,72 @@ class InstanceRunner:
                 self._mark_watching()
                 return ("WATCH", {})
             self._sleep(self.deps.pause_sleep)
+
+    # ---- 自动过验证：构建与降级计数 -------
+
+    def _build_auto_clicker(self):
+        """插拔式：开关关闭或已降级时返回 None，新增代码零执行。"""
+        if not bool(getattr(self.cfg.runtime, "auto_challenge_click", False)):
+            return None
+        try:
+            from .challenge_click import MAX_FAIL_STREAK, ChallengeAutoClicker
+        except Exception as exc:
+            self._emit("WARNING", f"自动过验证：模块加载失败 {type(exc).__name__}，本次回退人工")
+            return None
+        streak = 0
+        try:
+            data = self._state.data if self._state is not None else None
+            if isinstance(data, dict):
+                streak = int(data.get("auto_click_fail_streak") or 0)
+        except Exception:
+            pass
+        if streak >= MAX_FAIL_STREAK:
+            self._emit("INFO", f"自动过验证：连续失败 {streak} 次（已达降级阈值 {MAX_FAIL_STREAK}），"
+                               "本实例已降级为纯人工（人工通过一次后自动重置）")
+            return None
+        return ChallengeAutoClicker(self._page, log_fn=self._emit)
+
+    def _auto_click_on_recovered(self, aclicker, old_reason: str, challenge_group: set) -> None:
+        """验证恢复后的自动点击结算。
+
+        自动通过 → 清零失败计数；人工通过（自动失败/跳过/已降级）→ 同样清零，
+        否则降级后 aclicker 为 None、永无清零机会，会形成永久降级。
+        """
+        if aclicker is not None and aclicker.result == "pending":
+            aclicker.mark_passed()
+            self._emit("INFO", "自动过验证：点击后验证通过，已自动继续（省去人工勾选）")
+            self._auto_click_streak_reset()
+            return
+        if old_reason in challenge_group:
+            self._auto_click_streak_reset()
+
+    def _auto_click_streak_incr(self) -> None:
+        try:
+            data = self._state.data if self._state is not None else None
+            if not isinstance(data, dict):
+                return
+            streak = int(data.get("auto_click_fail_streak") or 0) + 1
+            data["auto_click_fail_streak"] = streak
+            self._state.save()
+            try:
+                from .challenge_click import MAX_FAIL_STREAK
+            except Exception:
+                MAX_FAIL_STREAK = 2
+            if streak >= MAX_FAIL_STREAK:
+                self._emit("WARNING", f"自动过验证：连续失败 {streak} 次，下次启动将降级为纯人工（人工通过一次后重置）")
+        except Exception:
+            pass
+
+    def _auto_click_streak_reset(self) -> None:
+        try:
+            data = self._state.data if self._state is not None else None
+            if not isinstance(data, dict):
+                return
+            if data.get("auto_click_fail_streak"):
+                data["auto_click_fail_streak"] = 0
+                self._state.save()
+        except Exception:
+            pass
 
     # ---- 暂停 ----
     def _enter_pause(self, req: _PauseReq) -> None:
