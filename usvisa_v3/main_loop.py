@@ -1885,6 +1885,76 @@ class InstanceRunner:
                 pass
         return str(getattr(action, "detail", "") or "") or "守候中"
 
+    def _ensure_watch_calendar_ready(self, rule, sample):
+        """进入守候时：若仍在首页则自动跳转日历页；若日历页未选领馆则自动选择目标领馆。"""
+        kind = sample.get("kind") if isinstance(sample, dict) else None
+        active_fn = getattr(self._scheduler, "active_release", None)
+        in_window = bool(callable(active_fn) and active_fn(self._clock.now_lb()) is not None)
+        if kind == "access" and not in_window and callable(getattr(self._page, "get", None)):
+            self._stage("[程序] 守候启动：当前停留在首页，正在自动进入日历页（安排预约）…")
+            try:
+                nav = self._page.get(browser_mod.CALENDAR_URL, "calendar", rule=rule, deadline=20.0)
+            except egress_mod.BreakerError as exc:
+                raise self._pause_from_breaker(exc)
+            except PageNetworkError as exc:
+                self._emit("WARNING", f"[程序] 守候启动：自动进入日历页未完成（{exc.detail or exc.kind}），将在后续轮询重试")
+                return sample
+            except Exception as exc:
+                self._emit("WARNING", f"[程序] 守候启动：自动进入日历页异常（{type(exc).__name__}），将在后续轮询重试")
+                return sample
+            nav_sample = getattr(nav, "sample", None) if nav is not None else None
+            if isinstance(nav_sample, dict):
+                sample = nav_sample
+            else:
+                try:
+                    refreshed = self._page.inspect_calendar("inspect", rule)
+                    if isinstance(refreshed, dict):
+                        sample = refreshed
+                except egress_mod.BreakerError as exc:
+                    raise self._pause_from_breaker(exc)
+                except Exception:
+                    pass
+            kind = sample.get("kind") if isinstance(sample, dict) else None
+
+        if kind == "choose_post" and callable(getattr(self._page, "begin_action", None)):
+            post_name = str(getattr(rule, "post", "") or (self.cfg.posts[0] if self.cfg.posts else ""))
+            self._stage(f"[程序] 守候启动：日历页尚未选择领馆，正在自动选择 {post_name}…")
+            try:
+                handle = self._page.begin_action("select_post", rule, reloading=False)
+            except egress_mod.BreakerError as exc:
+                raise self._pause_from_breaker(exc)
+            except Exception as exc:
+                self._emit("WARNING", f"[程序] 守候启动：自动选择领馆失败（{type(exc).__name__}）")
+                return sample
+            hres = getattr(handle, "result", None)
+            hkind = hres.get("kind") if isinstance(hres, dict) else None
+            if hkind in {"clicked", "already_selected"}:
+                deadline = self._mono() + 15.0
+                latest = sample
+                while True:
+                    self._check_stop()
+                    greq = self._guards_tick(self._mono())
+                    if greq is not None:
+                        raise greq
+                    try:
+                        cur = self._page.inspect_calendar("inspect", rule)
+                    except egress_mod.BreakerError as exc:
+                        raise self._pause_from_breaker(exc)
+                    except Exception:
+                        cur = None
+                    if isinstance(cur, dict):
+                        latest = cur
+                        ck = cur.get("kind")
+                        if ck not in {"loading", "choose_post", None}:
+                            break
+                    if self._mono() >= deadline:
+                        break
+                    self._sleep(0.5)
+                sample = latest
+                final_kind = sample.get("kind") if isinstance(sample, dict) else "unknown"
+                self._stage(f"[程序] 守候启动：已自动选择领馆 {post_name}（日历状态={final_kind}）")
+        return sample
+
     def _step_watch(self, ctx):
         self._progress_key = None
         self._progress_since_mono = None
@@ -1903,6 +1973,7 @@ class InstanceRunner:
                 raise self._pause_from_breaker(exc)
             except Exception:
                 sample = None
+            sample = self._ensure_watch_calendar_ready(rule, sample)
             self._watch_progress_update(sample, self._mono())
             try:
                 obs = _call_compat(self._scheduler.mark_watch_start, sample,

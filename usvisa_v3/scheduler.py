@@ -511,7 +511,7 @@ class Scheduler:
         if obs in {"state_write_failed", "route_mismatch"}:
             return obs
         kind = sample.get("kind") if isinstance(sample, dict) else None
-        if kind in CAPTURE_KINDS:
+        if kind in CAPTURE_KINDS or self.next_regular_due_mono is None:
             self.schedule_regular_after_refresh(now_mono, now_lb)
         return obs
 
@@ -928,6 +928,49 @@ class Scheduler:
                 self._emit_simple("regular_refresh", "ok", post=post, now_lb=now_lb)
                 return res
             if nk == "choose_post":
+                if callable(getattr(self.page, "begin_action", None)):
+                    try:
+                        rule = self.rule_for(post)
+                        handle = self.page.begin_action("select_post", rule, reloading=False)
+                        hres = getattr(handle, "result", None)
+                        hkind = hres.get("kind") if isinstance(hres, dict) else None
+                        if hkind in {"clicked", "already_selected"}:
+                            sel_deadline = self._mono() + 15.0
+                            while True:
+                                cur = self.page.inspect_calendar("inspect", rule)
+                                if isinstance(cur, dict):
+                                    ck = cur.get("kind")
+                                    if ck not in {"loading", "choose_post", None}:
+                                        sample = cur
+                                        nk = self._normalize_kind(str(ck))
+                                        break
+                                if self._mono() >= sel_deadline:
+                                    break
+                                self._sleep(0.5)
+                    except BreakerError as exc:
+                        res = self._pause_from_breaker(exc, action="regular_refresh", post=post)
+                        self._emit_simple("regular_refresh", res.reason or "guard", post=post, now_lb=now_lb)
+                        return res
+                    except Exception:
+                        pass
+                if nk in CAPTURE_KINDS:
+                    obs = self._observe(sample, "regular_refresh")
+                    self._note_post(sample)
+                    if obs in {"state_write_failed", "route_mismatch"}:
+                        res = self._pause(obs, action="regular_refresh", post=post)
+                        self._emit_simple("regular_refresh", obs, post=post, now_lb=now_lb)
+                        return res
+                    observed = sample.get("post") if isinstance(sample, dict) else None
+                    if isinstance(observed, str) and observed in self.posts:
+                        self.rotation_index = (self.posts.index(observed) + 1) % len(self.posts)
+                    elif post in self.posts:
+                        self.rotation_index = (self.posts.index(post) + 1) % len(self.posts)
+                    self.screening.reset()
+                    self.schedule_regular_after_refresh(now_mono, now_lb)
+                    res = ExecResult(status="ok", action="regular_refresh", result="ok",
+                                     sample=sample, post=post)
+                    self._emit_simple("regular_refresh", "ok", post=post, now_lb=now_lb)
+                    return res
                 selected = sample.get("post") if isinstance(sample, dict) else None
                 if isinstance(selected, str) and selected in self.posts:
                     self.rotation_index = (self.posts.index(selected) + 1) % len(self.posts)

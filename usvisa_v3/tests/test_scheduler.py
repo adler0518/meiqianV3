@@ -531,6 +531,13 @@ class FastReadTests(SchedulerTestBase):
                                          now_lb=at(3), now_mono=1001.0)
         self.assertEqual((r2.status, r2.reason), ("pause", "window_action_outcome_uncertain"))
 
+    def test_mark_watch_start_choose_post_still_schedules_regular_poll(self):
+        scheduler = self.make(now=at(-120))
+        self.assertIsNone(scheduler.next_regular_due_mono)
+        scheduler.mark_watch_start({"kind": "choose_post", "post": ""},
+                                   now_lb=at(-120), now_mono=1000.0)
+        self.assertIsNotNone(scheduler.next_regular_due_mono)
+
     def test_fast_read_precondition_post_mismatch(self):
         scheduler = self.make(now=at(2), posts=["上海", "北京"])
         self.mark(scheduler, release_attempted=True, release_ok=True)

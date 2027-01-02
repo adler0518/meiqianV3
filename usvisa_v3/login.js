@@ -103,9 +103,16 @@ return (() => {
     (kba.length > 0 || /security|安全问题/i.test(path + " " + title));
 
   function authPositive() {
-    const hrefSignal = nodes("a[href]").some(a => visible(a) && a.origin === location.origin &&
-      (/\/applicant_details\/application_details/i.test(a.pathname || "") ||
-       /\/signout(?:[/?#]|$)/i.test(a.pathname || "") || /\/logout(?:[/?#]|$)/i.test(a.pathname || "")));
+    const hrefSignal = nodes("a[href]").some(a => a.origin === location.origin && (
+      /\/signout(?:[/?#]|$)/i.test(a.pathname || "") ||
+      /\/logout(?:[/?#]|$)/i.test(a.pathname || "") ||
+      (visible(a) && (
+        /\/applicant_details\/application_details/i.test(a.pathname || "") ||
+        /\/schedule\/?$/i.test(a.pathname || "") ||
+        /\/manage_applications/i.test(a.pathname || "") ||
+        /\/applicant_home/i.test(a.pathname || "")
+      ))
+    ));
     const dropdown = nodes("a.dropdown-toggle[title]").some(a => visible(a) && clean(a.innerText));
     return hrefSignal || dropdown;
   }

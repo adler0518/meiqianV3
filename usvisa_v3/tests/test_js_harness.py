@@ -529,6 +529,15 @@ class JsHarnessTests(unittest.TestCase):
         public = self.h.login("home_public.html", action="inspect", path="/zh-CN/")
         self.assertEqual(public["kind"], "login_landing")
         self.assertFalse(public["authenticated"])
+        # 窄屏折叠菜单：/SignOut 不可见但 DOM 中存在，且左侧可见「安排预约」(/zh-CN/schedule/)
+        self.h.open("home_public.html", "/zh-CN/")
+        self.h.eval_on_page(
+            "document.body.innerHTML = '<nav><a href=\"/zh-CN/SignOut\" style=\"display:none\">退出</a></nav>"
+            "<aside><a href=\"/zh-CN/schedule/\">安排预约</a></aside><main>注意事项和说明</main>';"
+        )
+        narrow = self.h.login("home_public.html", action="inspect", path="/zh-CN/", reload=False)
+        self.assertEqual(narrow["kind"], "home")
+        self.assertTrue(narrow["authenticated"])
 
     def test_kba_flow_and_no_single_answer_fallback(self):
         inspect = self.h.login("kba.html", action="inspect")

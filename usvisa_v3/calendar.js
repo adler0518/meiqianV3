@@ -420,9 +420,10 @@ function authPositive() {
   if (here.host === "atlasauth.b2clogin.com") return false;
   if (/\/signin/i.test(pagePath)) return false;
   if (all("input").some(el => shown(el) && el.type === "password")) return false;
+  const allLinks = all("a[href]");
+  if (allLinks.some(a => { try { const u = new URL(a.href, here.href); return u.origin === here.origin && /\/(?:signout|logout)(?:[/?#]|$)/i.test(u.pathname); } catch (_) { return false; } })) return true;
   const links = all("a").filter(shown);
-  if (links.some(a => { try { const u = new URL(a.href, here.href); return u.origin === here.origin && /\/applicant_details\/application_details/i.test(u.pathname); } catch (_) { return false; } })) return true;
-  if (links.some(a => { try { const u = new URL(a.href, here.href); return u.origin === here.origin && /\/(?:signout|logout)/i.test(u.pathname); } catch (_) { return false; } })) return true;
+  if (links.some(a => { try { const u = new URL(a.href, here.href); return u.origin === here.origin && (/\/applicant_details\/application_details/i.test(u.pathname) || /\/schedule\/?$/i.test(u.pathname) || /\/manage_applications/i.test(u.pathname)); } catch (_) { return false; } })) return true;
   if (links.some(a => a.classList.contains("dropdown-toggle") && clean(a.getAttribute("title")))) return true;
   return false;
 }
