@@ -389,6 +389,38 @@ class ProxyConfigValidationTests(ConfigTestBase):
         self.assertNotIn(PASSWORD, str(ctx.exception))
         self.assertNotIn(PROXY_BASE, str(ctx.exception))
 
+    def test_travel_date_fallback_and_weekdays_validation(self):
+        # 未填 date_range.end 时，按 travel_date 前一日自动推算
+        cfg, _, _ = self._load(extra={
+            "travel_date": "2027-04-27",
+            "date_range": {"start": "", "end": ""},
+            "weekdays": [5, 3, 4, 3],
+            "applicant_name": "胡峻铭",
+            "notes": "约周三--周五就行",
+        })
+        self.assertEqual(cfg.applicant_name, "胡峻铭")
+        self.assertEqual(cfg.travel_date, "2027-04-27")
+        self.assertEqual(cfg.date_end, "2027-04-26")
+        self.assertEqual(cfg.weekdays, (3, 4, 5))
+        self.assertEqual(cfg.notes, "约周三--周五就行")
+
+        # 显式填写了 date_range.end 时不被 travel_date 覆盖
+        cfg2, _, _ = self._load(extra={
+            "travel_date": "2027-05-14",
+            "date_range": {"start": "2027-02-01", "end": "2027-02-28"},
+        })
+        self.assertEqual(cfg2.date_end, "2027-02-28")
+
+        # 非法 weekdays / travel_date 拒绝
+        for bad_wd in ([0], [8], [True], ["3"], "3"):
+            with self.subTest(weekdays=bad_wd):
+                with self.assertRaises(ConfigError):
+                    self._load(extra={"weekdays": bad_wd})
+        with self.assertRaises(ConfigError):
+            self._load(extra={"travel_date": "2027/04/27"})
+        with self.assertRaises(ConfigError):
+            self._load(extra={"travel_date": "2027-04-27", "date_range": {"start": "2027-04-27", "end": ""}})
+
 
 class ProxyProviderTests(ConfigTestBase):
     """多代理提供商选择：iproyal（默认）/ kdl（快代理 FPS）/ decodo。"""

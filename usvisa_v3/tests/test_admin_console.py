@@ -263,6 +263,49 @@ class RealStoreTests(unittest.TestCase):
                 self.assertFalse(ok)
                 self.assertEqual(code, 400)
                 self.assertIn("代理提供商", error)
+                ok, error, code = store.update_profile("gj_shanghai", {"travel_date": "2027/05/01"})
+                self.assertFalse(ok)
+                self.assertEqual(code, 400)
+                ok, error, code = store.update_profile("gj_shanghai", {"weekdays": [0]})
+                self.assertFalse(ok)
+                self.assertEqual(code, 400)
+                ok, error, code = store.update_profile("gj_shanghai", {
+                    "travel_date": "2027-04-27", "date_start": "2027-04-27", "date_end": ""})
+                self.assertFalse(ok)
+                self.assertEqual(code, 400)
+
+    def test_applicant_name_travel_date_and_booking_suggestion_summary(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            with _instance(tmp_path) as (master, config_path, _secrets):
+                store = ac.RealAdminStore(master)
+                ok, error, code = store.update_profile("gj_shanghai", {
+                    "applicant_name": "胡峻铭",
+                    "travel_date": "2027-04-27",
+                    "date_start": "",
+                    "date_end": "",
+                    "weekdays": [5, 3, 4],
+                    "notes": "出行时间 2027.04.27，约周三--周五就行",
+                })
+                self.assertTrue(ok, error)
+                self.assertEqual(code, 200)
+                snap = store.snapshot()[0]
+                self.assertEqual(snap["applicant_name"], "胡峻铭")
+                self.assertEqual(snap["travel_date"], "2027-04-27")
+                self.assertEqual(snap["date_range_end"], "")
+                self.assertEqual(snap["effective_date_end"], "2027-04-26")
+                self.assertTrue(snap["date_end_auto"])
+                self.assertEqual(snap["weekdays"], [3, 4, 5])
+                self.assertEqual(snap["weekdays_text"], "周三~周五")
+                self.assertEqual(snap["booking_date_text"], "即日起 ~ 2027-04-26")
+                self.assertIn("按出行前推算", snap["booking_prefs_text"])
+                self.assertIn("周三~周五", snap["booking_prefs_text"])
+                saved = json.loads(config_path.read_text(encoding="utf-8"))
+                self.assertEqual(saved["applicant_name"], "胡峻铭")
+                self.assertEqual(saved["travel_date"], "2027-04-27")
+                self.assertEqual(saved["weekdays"], [3, 4, 5])
+                for token in ("名称", "计划出行时间", "预约时间建议", "col-status", "edit-weekday", "edit-travel-date"):
+                    self.assertIn(token, ac.ADMIN_HTML, token)
 
     def test_update_profile_switches_proxy_provider_and_persists_creds(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -61,7 +61,11 @@ class Config:
     posts: tuple[str, ...] = ("上海",)
     date_start: str = ""
     date_end: str = ""
+    weekdays: tuple[int, ...] = ()
     blacklist: frozenset[str] = frozenset()
+    applicant_name: str = ""
+    travel_date: str = ""
+    notes: str = ""
     members: tuple[dict, ...] = ()
     names: tuple[str, ...] = ()
     parts: tuple[str, ...] = ()
@@ -280,13 +284,40 @@ def load_config(config_path, secrets_path, workdir, instance_id: str = "default"
     if len(set(names)) != len(names):
         raise ConfigError("members 姓名重复")
 
+    applicant_name_raw = raw.get("applicant_name")
+    if applicant_name_raw is None:
+        applicant_name = ""
+    elif isinstance(applicant_name_raw, str):
+        applicant_name = applicant_name_raw.strip()
+    else:
+        raise ConfigError("applicant_name 必须为字符串")
+    travel_date = _check_date(raw.get("travel_date"), "travel_date")
+    notes_raw = raw.get("notes")
+    if notes_raw is None:
+        notes = ""
+    elif isinstance(notes_raw, str):
+        notes = notes_raw.strip()
+    else:
+        raise ConfigError("notes 必须为字符串")
+
     date_range = raw.get("date_range") or {}
     if not isinstance(date_range, dict):
         raise ConfigError("date_range 格式非法")
     date_start = _check_date(date_range.get("start"), "date_range.start")
     date_end = _check_date(date_range.get("end"), "date_range.end")
+    if not date_end and travel_date:
+        date_end = (date.fromisoformat(travel_date) - timedelta(days=1)).isoformat()
     if date_start and date_end and date_start > date_end:
         raise ConfigError("date_range.start 不能晚于 date_range.end")
+    weekdays_raw = raw.get("weekdays") or []
+    if not isinstance(weekdays_raw, list):
+        raise ConfigError("weekdays 需为列表")
+    weekdays_set: set[int] = set()
+    for wd in weekdays_raw:
+        if isinstance(wd, bool) or not isinstance(wd, int) or not (1 <= wd <= 7):
+            raise ConfigError("weekdays 仅允许 1~7 的整数（1=周一 ... 7=周日）")
+        weekdays_set.add(wd)
+    weekdays = tuple(sorted(weekdays_set))
     blacklist_raw = raw.get("blacklist") or []
     if not isinstance(blacklist_raw, list):
         raise ConfigError("blacklist 需为列表")
@@ -481,7 +512,9 @@ def load_config(config_path, secrets_path, workdir, instance_id: str = "default"
         instance_id=instance_id, workdir=Path(workdir), username=username,
         account_fp=account_fp, security_answers=clean_answers, password=password,
         proxy=proxy, profile_mode=profile_mode, posts=posts,
-        date_start=date_start, date_end=date_end, blacklist=blacklist,
+        date_start=date_start, date_end=date_end, weekdays=weekdays,
+        blacklist=blacklist, applicant_name=applicant_name,
+        travel_date=travel_date, notes=notes,
         members=tuple(members), names=tuple(names), parts=tuple(parts),
         ranges=tuple(ranges), release_overrides=overrides, reschedule=resched,
         reschedule_enabled=reschedule_enabled, reschedule_remaining=reschedule_remaining,

@@ -139,6 +139,19 @@ class ValidDateTests(unittest.TestCase):
         open_rule = Rule(post="上海")
         self.assertTrue(valid_date("2099-12-31", open_rule, NOW))
 
+    def test_valid_date_weekdays_filter_and_fingerprint(self):
+        # 2027-01-11 is Monday (1), 12 Tue (2), 13 Wed (3), 14 Thu (4), 15 Fri (5), 16 Sat (6), 17 Sun (7)
+        rule = Rule(post="武汉", weekdays=(3, 4, 5))
+        self.assertFalse(valid_date("2027-01-11", rule, NOW))
+        self.assertFalse(valid_date("2027-01-12", rule, NOW))
+        self.assertTrue(valid_date("2027-01-13", rule, NOW))
+        self.assertTrue(valid_date("2027-01-14", rule, NOW))
+        self.assertTrue(valid_date("2027-01-15", rule, NOW))
+        self.assertFalse(valid_date("2027-01-16", rule, NOW))
+        self.assertFalse(valid_date("2027-01-17", rule, NOW))
+        r_plain = Rule(post="武汉")
+        self.assertNotEqual(fingerprint(rule), fingerprint(r_plain))
+
 
 class ValidTimeTests(unittest.TestCase):
     def test_valid_time_format_and_past(self):

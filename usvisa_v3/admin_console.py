@@ -70,8 +70,40 @@ EXIT_REASON_LABELS = {
 }
 
 PART_LABELS = {"morning": "上午", "afternoon": "下午"}
+WEEKDAY_LABELS = {1: "周一", 2: "周二", 3: "周三", 4: "周四", 5: "周五", 6: "周六", 7: "周日"}
 TIME_RANGE_RE = re.compile(r"^([01]\d|2[0-3]):[0-5]\d-([01]\d|2[0-3]):[0-5]\d$")
 PROVIDER_LABELS = {"iproyal": "IPRoyal", "kdl": "快代理", "decodo": "Decodo"}
+
+
+def _format_weekdays(weekdays: list[int]) -> str:
+    ordered = sorted({wd for wd in weekdays if not isinstance(wd, bool) and isinstance(wd, int) and 1 <= wd <= 7})
+    if not ordered:
+        return ""
+    runs: list[tuple[int, int]] = []
+    start = prev = ordered[0]
+    for wd in ordered[1:]:
+        if wd == prev + 1:
+            prev = wd
+        else:
+            runs.append((start, prev))
+            start = prev = wd
+    runs.append((start, prev))
+    parts: list[str] = []
+    for lo, hi in runs:
+        if hi - lo >= 2:
+            parts.append(f"{WEEKDAY_LABELS[lo]}~{WEEKDAY_LABELS[hi]}")
+        elif hi == lo + 1:
+            parts.append(WEEKDAY_LABELS[lo])
+            parts.append(WEEKDAY_LABELS[hi])
+        else:
+            parts.append(WEEKDAY_LABELS[lo])
+    return "、".join(parts)
+
+
+def _day_before(iso_date: str) -> str:
+    if not iso_date or not _valid_date(iso_date):
+        return ""
+    return (date.fromisoformat(iso_date) - timedelta(days=1)).isoformat()
 
 
 def _now_iso() -> str:
@@ -383,9 +415,21 @@ class RealAdminStore:
                 "surname_en": surname,
                 "given_name_en": given,
             })
+        applicant_name = str(cfg.get("applicant_name") or "").strip()
+        travel_date = str(cfg.get("travel_date") or "").strip()
+        notes = str(cfg.get("notes") or "").strip()
         date_range = cfg.get("date_range") if isinstance(cfg.get("date_range"), dict) else {}
         date_start = str(date_range.get("start") or "").strip()
         date_end = str(date_range.get("end") or "").strip()
+        auto_date_end = _day_before(travel_date) if (not date_end and travel_date) else ""
+        effective_date_end = date_end or auto_date_end
+        date_end_auto = bool(auto_date_end)
+        raw_weekdays = cfg.get("weekdays") if isinstance(cfg.get("weekdays"), list) else []
+        weekdays = sorted({
+            wd for wd in raw_weekdays
+            if not isinstance(wd, bool) and isinstance(wd, int) and 1 <= wd <= 7
+        })
+        weekdays_text = _format_weekdays(weekdays)
         time_prefs = cfg.get("time_prefs") if isinstance(cfg.get("time_prefs"), dict) else {}
         time_parts: list[str] = []
         time_ranges: list[str] = []
@@ -401,6 +445,27 @@ class RealAdminStore:
         preferred_slot_text = "、".join(slots)
         raw_blacklist = cfg.get("blacklist") if isinstance(cfg.get("blacklist"), list) else []
         blacklist = [d.strip() for d in raw_blacklist if isinstance(d, str) and d.strip()]
+        if date_start and effective_date_end:
+            booking_date_text = f"{date_start} ~ {effective_date_end}"
+        elif date_start:
+            booking_date_text = f"{date_start} 起"
+        elif effective_date_end:
+            booking_date_text = f"即日起 ~ {effective_date_end}"
+        else:
+            booking_date_text = "不限日期"
+        booking_tags: list[str] = []
+        if date_end_auto:
+            booking_tags.append("按出行前推算")
+        if weekdays_text:
+            booking_tags.append(weekdays_text)
+        if preferred_slot_text:
+            booking_tags.append(preferred_slot_text)
+        if blacklist:
+            if len(blacklist) <= 2:
+                booking_tags.append(f"排除 {'、'.join(blacklist)}")
+            else:
+                booking_tags.append(f"排除 {len(blacklist)} 天")
+        booking_prefs_text = " · ".join(booking_tags)
         profile_mode = str(cfg.get("profile_mode") or "").strip()
 
         password = env.get("USVISA_PASSWORD", "").strip()
@@ -539,6 +604,9 @@ class RealAdminStore:
         start_mode = str(pacing.get("start_mode") or "before_release")
         return {
             "order_id": entry["id"],
+            "applicant_name": applicant_name,
+            "travel_date": travel_date,
+            "notes": notes,
             "user_name": username or "（待填写账号）",
             "username": username,
             "visa_type": str(cfg.get("visa_type") or "").strip(),
@@ -547,7 +615,13 @@ class RealAdminStore:
             "posts": posts,
             "date_range_start": date_start,
             "date_range_end": date_end,
-            "date_range": f"{date_start or '待填写'} 至 {date_end or '待填写'}",
+            "effective_date_end": effective_date_end,
+            "date_end_auto": date_end_auto,
+            "date_range": f"{date_start or '待填写'} 至 {effective_date_end or '待填写'}",
+            "weekdays": weekdays,
+            "weekdays_text": weekdays_text,
+            "booking_date_text": booking_date_text,
+            "booking_prefs_text": booking_prefs_text,
             "time_parts": time_parts,
             "time_ranges": time_ranges,
             "preferred_slot_text": preferred_slot_text,
@@ -631,6 +705,24 @@ class RealAdminStore:
             env_updates: dict[str, str] = {}
             existing_env = entry.get("env") if isinstance(entry.get("env"), dict) else {}
             try:
+                if "applicant_name" in profile:
+                    value = profile["applicant_name"]
+                    if not isinstance(value, str):
+                        raise ValueError("申请人名称必须为字符串")
+                    cfg["applicant_name"] = value.strip()
+                if "travel_date" in profile:
+                    value = profile["travel_date"]
+                    if not isinstance(value, str):
+                        raise ValueError("计划出行时间必须为字符串")
+                    clean = value.strip()
+                    if not _valid_date(clean):
+                        raise ValueError("travel_date 需为 YYYY-MM-DD")
+                    cfg["travel_date"] = clean
+                if "notes" in profile:
+                    value = profile["notes"]
+                    if not isinstance(value, str):
+                        raise ValueError("备注必须为字符串")
+                    cfg["notes"] = value.strip()
                 if "username" in profile:
                     value = profile["username"]
                     if not isinstance(value, str):
@@ -671,6 +763,25 @@ class RealAdminStore:
                 end = str(date_range.get("end") or "")
                 if start and end and start > end:
                     raise ValueError("date_range.start 不能晚于 date_range.end")
+                effective_travel = str(cfg.get("travel_date") or "").strip()
+                if start and not end and effective_travel and _valid_date(effective_travel):
+                    auto_end = _day_before(effective_travel)
+                    if auto_end and start > auto_end:
+                        raise ValueError(f"date_range.start 不能晚于计划出行前一日（{auto_end}）")
+                if "weekdays" in profile:
+                    value = profile["weekdays"]
+                    if not isinstance(value, list):
+                        raise ValueError("weekdays 需为列表")
+                    clean_weekdays: list[int] = []
+                    for wd in value:
+                        if isinstance(wd, str) and wd.strip().isdigit():
+                            wd = int(wd.strip())
+                        if isinstance(wd, bool) or not isinstance(wd, int) or not (1 <= wd <= 7):
+                            raise ValueError("weekdays 仅允许 1~7 的整数（1=周一 ... 7=周日）")
+                        if wd not in clean_weekdays:
+                            clean_weekdays.append(wd)
+                    clean_weekdays.sort()
+                    cfg["weekdays"] = clean_weekdays
                 time_prefs = cfg.get("time_prefs") if isinstance(cfg.get("time_prefs"), dict) else {}
                 cfg["time_prefs"] = time_prefs
                 if "time_parts" in profile:
@@ -1002,15 +1113,24 @@ main { padding: 20px; max-width: 1600px; margin: 0 auto; }
 .panel-head { padding: 14px 16px; border-bottom: 1px solid #e4ebf3; display: flex; justify-content: space-between; gap: 12px; align-items: center; }
 .hint { color: #627d98; font-size: 12px; }
 .table-wrap { overflow: auto; }
-.order-table { width: 100%; border-collapse: collapse; min-width: 1120px; }
-.order-table th, .order-table td { padding: 12px 14px; border-bottom: 1px solid #e4ebf3; vertical-align: top; text-align: left; }
-.order-table th { color: #627d98; font-size: 12px; font-weight: 700; background: #f8fbff; position: sticky; top: 0; z-index: 1; }
+.order-table { width: 100%; border-collapse: collapse; min-width: 1220px; }
+.order-table th, .order-table td { padding: 10px 10px; border-bottom: 1px solid #e4ebf3; vertical-align: top; text-align: left; }
+.order-table th { color: #627d98; font-size: 12px; font-weight: 700; background: #f8fbff; position: sticky; top: 0; z-index: 1; white-space: nowrap; }
 .row { cursor: pointer; }
 .row:hover { background: #f6fbff; }
 .row.selected { outline: 2px solid #2680c2; outline-offset: -2px; background: #f6fbff; }
 .primary { font-weight: 700; }
 .sub-text { color: #627d98; font-size: 12px; margin-top: 4px; line-height: 1.35; }
-.status-stack { min-width: 138px; }
+.col-status { width: 108px; max-width: 116px; }
+.status-stack { min-width: 80px; max-width: 108px; }
+.status-stack .sub-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.col-name { min-width: 84px; max-width: 140px; }
+.col-travel { white-space: nowrap; min-width: 104px; }
+.col-booking { min-width: 185px; max-width: 240px; }
+.tag-list { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 4px; }
+.mini-tag { display: inline-block; padding: 2px 6px; border-radius: 5px; font-size: 11px; font-weight: 600; background: #e8f1fa; color: #1e4e79; white-space: nowrap; }
+.mini-tag.auto { background: #eef2f7; color: #486581; }
+.mini-tag.warn { background: #fef3c7; color: #92400e; }
 .badge { display: inline-block; border-radius: 999px; padding: 5px 10px; font-size: 12px; font-weight: 700; white-space: nowrap; }
 .idle { background: #e4ebf3; color: #334e68; }
 .wait { background: #dbeafe; color: #0b3d91; }
@@ -1100,9 +1220,12 @@ code { background: #eef2f7; padding: 2px 5px; border-radius: 5px; }
       <table class="order-table">
         <thead>
           <tr>
-            <th>状态</th>
+            <th class="col-status">状态</th>
+            <th class="col-name">名称</th>
             <th>用户/订单</th>
             <th>区域/领馆</th>
+            <th class="col-travel">计划出行时间</th>
+            <th class="col-booking">预约时间建议</th>
             <th>放号时间</th>
             <th>成员</th>
             <th>资料完整度</th>
@@ -1173,8 +1296,9 @@ function div(className, text) {
   if (text !== undefined) d.textContent = text;
   return d;
 }
-function cell(child) {
+function cell(child, className) {
   const td = document.createElement('td');
+  if (className) td.className = className;
   td.appendChild(child);
   return td;
 }
@@ -1207,8 +1331,14 @@ function renderRows() {
 
     const status = div('status-stack');
     status.appendChild(div(`badge ${statusClass(order.status)}`, order.status_label || order.status));
-    status.appendChild(div('sub-text', order.current_step || '--'));
-    tr.appendChild(cell(status));
+    const stepText = div('sub-text', order.current_step || '--');
+    stepText.title = order.current_step || '';
+    status.appendChild(stepText);
+    tr.appendChild(cell(status, 'col-status'));
+
+    const nameBox = div();
+    nameBox.appendChild(div('primary', order.applicant_name || '--'));
+    tr.appendChild(cell(nameBox, 'col-name'));
 
     const user = div();
     user.appendChild(div('primary', order.user_name));
@@ -1220,6 +1350,31 @@ function renderRows() {
     region.appendChild(div('primary', order.target_post || '待填写'));
     region.appendChild(div('sub-text', order.region || '--'));
     tr.appendChild(cell(region));
+
+    const travel = div();
+    travel.appendChild(div('primary', order.travel_date || '未指定'));
+    if (order.travel_date) {
+      const hint = div('sub-text', '仅展示');
+      if (order.notes) hint.title = order.notes;
+      travel.appendChild(hint);
+    }
+    tr.appendChild(cell(travel, 'col-travel'));
+
+    const booking = div();
+    booking.appendChild(div('primary', order.booking_date_text || '不限日期'));
+    const tags = div('tag-list');
+    if (order.date_end_auto) tags.appendChild(div('mini-tag auto', '按出行前推算'));
+    if (order.weekdays_text) tags.appendChild(div('mini-tag', order.weekdays_text));
+    if (order.preferred_slot_text) tags.appendChild(div('mini-tag', order.preferred_slot_text));
+    const bl = order.blacklist || [];
+    if (bl.length) {
+      const blTag = div('mini-tag warn', bl.length <= 2 ? `排除 ${bl.join('、')}` : `排除 ${bl.length} 天`);
+      blTag.title = `排除日期：${bl.join(', ')}`;
+      tags.appendChild(blTag);
+    }
+    if (tags.childNodes.length) booking.appendChild(tags);
+    if (order.notes) booking.title = order.notes;
+    tr.appendChild(cell(booking, 'col-booking'));
 
     const release = div();
     release.appendChild(div('primary', order.release_rule || '--'));
@@ -1655,7 +1810,9 @@ function renderModal() {
     return;
   }
   modal.hidden = false;
-  document.getElementById('modal-title').textContent = `${order.user_name} · ${order.region || '领区待填写'}`;
+  document.getElementById('modal-title').textContent = order.applicant_name
+    ? `${order.applicant_name}（${order.user_name}）· ${order.region || '领区待填写'}`
+    : `${order.user_name} · ${order.region || '领区待填写'}`;
   document.getElementById('modal-meta').textContent = `${order.order_id} · 目标领馆 ${order.target_post || '待填写'} · 放号时间 ${order.release_rule || '--'} · 成员 ${order.member_count} 人`;
   const root = document.getElementById('detail');
   root.replaceChildren();
@@ -1673,6 +1830,10 @@ function renderModal() {
   editTitle.textContent = '订单与账号资料（带 * 号为必填，未填已标红）';
   editBox.appendChild(editTitle);
   const formGrid = div('form-grid');
+
+  const applicantNameInput = makeInput('text', order.applicant_name, '如 徐伟萌（可选）');
+  applicantNameInput.id = 'edit-applicant-name';
+  formGrid.appendChild(formField('申请人名称', false, applicantNameInput, false));
 
   const usernameInput = makeInput('text', order.username, '账号用户名（必填）');
   usernameInput.id = 'edit-username';
@@ -1707,13 +1868,39 @@ function renderModal() {
   profileSelect.id = 'edit-profile-mode';
   formGrid.appendChild(formField('profile_mode', true, profileSelect, !['persistent', 'fresh'].includes(order.profile_mode)));
 
+  const travelDateInput = makeInput('text', order.travel_date, 'YYYY-MM-DD（仅展示，未填结束日期时按前一日推算）');
+  travelDateInput.id = 'edit-travel-date';
+  formGrid.appendChild(formField('计划出行时间（仅展示）', false, travelDateInput, false));
+
   const dateStartInput = makeInput('text', order.date_range_start, 'YYYY-MM-DD（可选）');
   dateStartInput.id = 'edit-date-start';
   formGrid.appendChild(formField('日期范围开始', false, dateStartInput, false));
 
-  const dateEndInput = makeInput('text', order.date_range_end, 'YYYY-MM-DD（可选）');
+  const dateEndInput = makeInput('text', order.date_range_end, order.travel_date ? `留空则自动推算为 ${order.effective_date_end}` : 'YYYY-MM-DD（可选）');
   dateEndInput.id = 'edit-date-end';
   formGrid.appendChild(formField('日期范围结束', false, dateEndInput, false));
+
+  const weekdaysWrap = div('form-field');
+  weekdaysWrap.style.gridColumn = '1 / -1';
+  const weekdaysLabel = document.createElement('label');
+  weekdaysLabel.textContent = '星期偏好（可选，不选表示不限）';
+  weekdaysWrap.appendChild(weekdaysLabel);
+  const weekdaysRow = div('controls');
+  const curWeekdays = new Set(order.weekdays || []);
+  for (const [val, txt] of [[1, '周一'], [2, '周二'], [3, '周三'], [4, '周四'], [5, '周五'], [6, '周六'], [7, '周日']]) {
+    const lbl = document.createElement('label');
+    lbl.className = 'check-option';
+    const cb = document.createElement('input');
+    cb.type = 'checkbox';
+    cb.className = 'edit-weekday';
+    cb.value = String(val);
+    cb.checked = curWeekdays.has(val);
+    lbl.appendChild(cb);
+    lbl.appendChild(document.createTextNode(txt));
+    weekdaysRow.appendChild(lbl);
+  }
+  weekdaysWrap.appendChild(weekdaysRow);
+  formGrid.appendChild(weekdaysWrap);
 
   const timePartsWrap = div('form-field');
   const timePartsLabel = document.createElement('label');
@@ -1743,6 +1930,12 @@ function renderModal() {
   const blacklistInput = makeInput('text', (order.blacklist || []).join(', '), '如 2027-01-10, 2027-01-15（可选）');
   blacklistInput.id = 'edit-blacklist';
   formGrid.appendChild(formField('排除日期（黑名单）', false, blacklistInput, false));
+
+  const notesInput = makeInput('text', order.notes, '如 出行时间 2027.04.27，约周三--周五就行（可选）');
+  notesInput.id = 'edit-notes';
+  const notesField = formField('客户备注（原始需求）', false, notesInput, false);
+  notesField.style.gridColumn = '1 / -1';
+  formGrid.appendChild(notesField);
 
   editBox.appendChild(formGrid);
 
@@ -1865,12 +2058,16 @@ async function stopOrder(orderId) {
 }
 async function saveProfile(orderId, opts) {
   const profile = {};
+  profile.applicant_name = document.getElementById('edit-applicant-name').value.trim();
+  profile.travel_date = document.getElementById('edit-travel-date').value.trim();
+  profile.notes = document.getElementById('edit-notes').value.trim();
   profile.username = document.getElementById('edit-username').value.trim();
   profile.visa_type = document.getElementById('edit-visa-type').value.trim();
   profile.target_post = document.getElementById('edit-post').value;
   profile.profile_mode = document.getElementById('edit-profile-mode').value;
   profile.date_start = document.getElementById('edit-date-start').value.trim();
   profile.date_end = document.getElementById('edit-date-end').value.trim();
+  profile.weekdays = Array.from(document.querySelectorAll('.edit-weekday:checked')).map(cb => Number(cb.value));
   profile.time_parts = Array.from(document.querySelectorAll('.edit-time-part:checked')).map(cb => cb.value);
   profile.time_ranges = document.getElementById('edit-time-ranges').value.trim();
   profile.blacklist = document.getElementById('edit-blacklist').value.trim();

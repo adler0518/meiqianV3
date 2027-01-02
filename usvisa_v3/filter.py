@@ -24,6 +24,7 @@ class Rule:
     names: tuple[str, ...] = ()
     start: str = ""
     end: str = ""
+    weekdays: tuple[int, ...] = ()
     blacklist: frozenset[str] = frozenset()
     parts: tuple[str, ...] = ()
     ranges: tuple[tuple[str, str], ...] = ()
@@ -44,6 +45,8 @@ class Rule:
             self.ranges = tuple(tuple(item) for item in self.ranges)
         if isinstance(self.blacklist, (list, set)):
             self.blacklist = frozenset(self.blacklist)
+        if isinstance(self.weekdays, (list, set)):
+            self.weekdays = tuple(sorted(int(wd) for wd in self.weekdays))
         if isinstance(self.posts, list):
             self.posts = tuple(self.posts)
         if isinstance(self.names, list):
@@ -71,6 +74,7 @@ def fingerprint(rule: "Rule") -> str:
     payload = {
         "post": rule.post, "post_en": rule.post_en, "posts": list(rule.posts),
         "names": list(rule.names), "start": rule.start, "end": rule.end,
+        "weekdays": list(rule.weekdays),
         "blacklist": sorted(rule.blacklist), "parts": list(rule.parts),
         "ranges": [list(item) for item in rule.ranges], "route": rule.route,
         "route_verified": bool(rule.route_verified),
@@ -89,7 +93,9 @@ def make_rule(cfg, route_state: dict | None = None, target_post: str | None = No
     post = target_post or cfg.posts[0]
     return Rule(
         post=post, post_en=POSTS_EN[post], posts=tuple(cfg.posts), names=tuple(cfg.names),
-        start=cfg.date_start, end=cfg.date_end, blacklist=frozenset(cfg.blacklist),
+        start=cfg.date_start, end=cfg.date_end,
+        weekdays=tuple(getattr(cfg, "weekdays", ())),
+        blacklist=frozenset(cfg.blacklist),
         parts=tuple(cfg.parts), ranges=tuple(tuple(item) for item in cfg.ranges),
         route=route if verified else "auto", route_verified=verified,
         generic_confirmation_route=cfg.route_calibration.get("generic_confirmation_route"),
@@ -160,6 +166,8 @@ def valid_date(day: str, rule: Rule, now_lb: datetime) -> bool:
     if rule.start and day < rule.start:
         return False
     if rule.end and day > rule.end:
+        return False
+    if rule.weekdays and parsed.isoweekday() not in rule.weekdays:
         return False
     if day in rule.blacklist:
         return False
